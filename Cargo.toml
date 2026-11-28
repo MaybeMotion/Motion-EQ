@@ -6,7 +6,7 @@ resolver = "2"
 members = ["motioneq-dsp", "motioneq-ipc", "motioneq-apo", "motioneq-installer", "motioneq"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 authors = ["Louis B"]
 rust-version = "1.80"

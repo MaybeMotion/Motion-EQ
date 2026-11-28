@@ -16,9 +16,18 @@ use motion_ui::widgets::{self, ButtonKind};
 use motioneq_dsp::import::{self, ImportedEq};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use crate::commands::{Command, Launch};
 use crate::engine::{Engine, Live, Status};
+use crate::presets::PresetEq;
 use crate::settings::{next_id, Animations, EqConfig, EqMode, ParamFilter, Settings, GRAPHIC_RANGE_DB};
 use crate::ui::{self, graphic::GraphicView, parametric::ParametricView, Glyph};
+
+mod presets_ui;
+mod settings_page;
+mod system;
+
+use presets_ui::NameDialog;
+use settings_page::{Confirm, HotkeySlot, InstallJob};
 
 const THEME_FADE_SECS: f64 = 0.35;
 /// New page: fade in while drifting up into place (as MotionHub).
@@ -33,12 +42,26 @@ enum View {
     Settings,
 }
 
+/// Automated UI checks (`MOTIONEQ_TEST_OFFSCREEN`): no tray icon, no global
+/// shortcuts, no command pipe and no single-instance lock, so a test copy
+/// can never interfere with the real one or with the keyboard.
+pub fn testing() -> bool {
+    std::env::var_os("MOTIONEQ_TEST_OFFSCREEN").is_some()
+}
+
+/// What Undo on a notice puts back.
+enum Undo {
+    /// The EQ before the change.
+    Eq(EqConfig),
+    /// A deleted preset.
+    RestorePreset(String, PresetEq),
+}
+
 /// A notice at the bottom of the window, optionally with Undo.
 struct Toast {
     text: String,
     detail: String,
-    /// The EQ before the change, for Undo.
-    undo: Option<EqConfig>,
+    undo: Option<Undo>,
     since: f64,
 }
 
@@ -72,12 +95,28 @@ pub struct EqApp {
     suite_rx: Receiver<motion_theme::suite::Suite>,
     toast: Option<Toast>,
     file_rx: Option<Receiver<Option<PathBuf>>>,
-    /// `--import <file>` from the command line, done on the first frame.
-    pending_import: Option<PathBuf>,
+    export_rx: Option<(Receiver<Option<PathBuf>>, String)>,
+
+    library: crate::presets::Library,
+    name_dialog: Option<NameDialog>,
+    tray: Option<crate::tray::Tray>,
+    hotkeys: crate::hotkeys::Hotkeys,
+    hotkeys_applied: Option<Vec<(Command, crate::settings::Shortcut)>>,
+    recording: Option<HotkeySlot>,
+    /// Commands from other launches (MotionLaunch, a second start).
+    commands_rx: Receiver<Command>,
+    /// Commands from this launch's command line, run on the first frame.
+    pending_commands: Vec<Command>,
+    /// Started in the tray: hide once eframe has shown the window.
+    hide_after_frames: u8,
+    quitting: bool,
+    startup_on: bool,
+    confirm: Option<Confirm>,
+    install: Option<InstallJob>,
 }
 
 impl EqApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, launch: Launch) -> Self {
         let ctx = cc.egui_ctx.clone();
         let mut hwnd = 0;
         if let Ok(handle) = cc.window_handle() {
@@ -85,7 +124,9 @@ impl EqApp {
                 hwnd = h.hwnd.get();
             }
         }
+        crate::window::set_hwnd(hwnd);
         style::install_fonts(&ctx);
+        let start_hidden = launch.background || (!launch.commands.is_empty() && launch.commands.iter().all(crate::commands::is_quiet));
 
         let mut settings = Settings::load();
         let (themes, _) = motion_theme::load_themes();
@@ -118,8 +159,7 @@ impl EqApp {
             engine,
             graphic: GraphicView::default(),
             parametric: ParametricView::default(),
-            // `--settings` opens straight to Settings (used by the tray in Stage 6).
-            view: if std::env::args().any(|a| a == "--settings") { View::Settings } else { View::Eq },
+            view: View::Eq,
             view_since: f64::NEG_INFINITY,
             mode_since: f64::NEG_INFINITY,
             save_at: None,
@@ -138,12 +178,23 @@ impl EqApp {
             },
             toast: None,
             file_rx: None,
-            pending_import: {
-                let args: Vec<String> = std::env::args().collect();
-                args.iter().position(|a| a == "--import").and_then(|i| args.get(i + 1)).map(PathBuf::from)
-            },
+            export_rx: None,
+            library: crate::presets::Library::load(),
+            name_dialog: None,
+            tray: if testing() { None } else { crate::tray::Tray::create(&ctx) },
+            hotkeys: crate::hotkeys::Hotkeys::start(&ctx),
+            hotkeys_applied: None,
+            recording: None,
+            commands_rx: if testing() { std::sync::mpsc::channel().1 } else { crate::window::listen(&ctx) },
+            pending_commands: launch.commands,
+            hide_after_frames: if start_hidden && !testing() { 2 } else { 0 },
+            quitting: false,
+            startup_on: crate::startup::is_enabled(),
+            confirm: None,
+            install: None,
         };
         app.apply_theme(&ctx);
+        app.publish_devices(0.0);
         app
     }
 
@@ -257,6 +308,8 @@ impl EqApp {
     /// The EQ changed: send it to the engine now, save the settings shortly.
     fn eq_changed(&mut self, now: f64) {
         self.engine.set(self.settings.eq.to_engine(), now);
+        self.sync_current_device();
+        self.publish_devices(now);
         self.save_at = Some(now + SAVE_DELAY);
     }
 
@@ -268,6 +321,10 @@ impl EqApp {
     }
 
     fn notify(&mut self, text: impl Into<String>, detail: impl Into<String>, undo: Option<EqConfig>, now: f64) {
+        self.notify_with(text, detail, undo.map(Undo::Eq), now);
+    }
+
+    fn notify_with(&mut self, text: impl Into<String>, detail: impl Into<String>, undo: Option<Undo>, now: f64) {
         self.toast = Some(Toast { text: text.into(), detail: detail.into(), undo, since: now });
     }
 
@@ -276,6 +333,10 @@ impl EqApp {
     /// Imports EQ text (a file's contents or pasted text). `source` names it
     /// in the notice.
     fn import_text(&mut self, text: &str, source: &str, now: f64) {
+        if crate::presets::looks_like_preset(text) {
+            self.import_preset_json(text, source, now);
+            return;
+        }
         let parsed = match import::parse(text) {
             Ok(p) => p,
             Err(e) => {
@@ -285,6 +346,7 @@ impl EqApp {
         };
         let before = self.settings.eq.clone();
         let eq = &mut self.settings.eq;
+        eq.preset = None; // an imported EQ is custom until saved as a preset
         let summary = match &parsed.eq {
             ImportedEq::Parametric(list) => {
                 eq.mode = EqMode::Parametric;
@@ -312,6 +374,7 @@ impl EqApp {
         if parsed.notes.len() > 3 {
             detail.push(format!("…and {} more note(s).", parsed.notes.len() - 3));
         }
+        detail.push("Keep it with Preset > Save as new preset.".into());
         self.mode_since = now;
         self.go(View::Eq, now);
         self.eq_changed(now);
@@ -332,13 +395,6 @@ impl EqApp {
 
     /// Dropped files, Ctrl+V with EQ text, and the Open dialog's answer.
     fn handle_import_input(&mut self, ctx: &egui::Context, now: f64) {
-        if let Some(path) = self.pending_import.take() {
-            self.import_file(&path, now);
-            // Automated UI checks: show the editor with a filter selected.
-            if std::env::var_os("MOTIONEQ_TEST_SELECT").is_some() {
-                self.parametric.selected = self.settings.eq.filters.first().map(|f| f.id);
-            }
-        }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if let Some(path) = dropped.first() {
             self.import_file(path, now);
@@ -485,6 +541,7 @@ impl EqApp {
                 self.eq_changed(now);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 if widgets::button(ui, &pal, "Reset", ButtonKind::Secondary)
                     .on_hover_text(if parametric { "Remove every filter" } else { "All bands back to 0 dB" })
                     .clicked()
@@ -502,31 +559,34 @@ impl EqApp {
                         self.notify(if parametric { "Removed every filter" } else { "All bands are back at 0 dB" }, "", Some(before), now);
                     }
                 }
-                ui.add_space(8.0);
                 if widgets::button(ui, &pal, "Import…", ButtonKind::Secondary)
-                    .on_hover_text("Import an AutoEQ / Equalizer APO / Peace .txt file.\nYou can also drag a file onto this window, or copy the text and press Ctrl+V here.")
+                    .on_hover_text("Import an AutoEQ / Equalizer APO / Peace .txt file, or a MotionEQ preset.\nYou can also drag a file onto this window, or copy the text and press Ctrl+V here.")
                     .clicked()
                     && self.file_rx.is_none()
                 {
                     self.file_rx = Some(crate::filedialog::open_eq_file(self.hwnd));
                 }
-                if !parametric {
-                    ui.add_space(8.0);
+                self.preset_button(ui, &pal, now);
+            });
+        });
+        ui.horizontal(|ui| {
+            let hint = if parametric {
+                "Drag a point to move a filter, scroll over it to change its width, double-click to add, right-click for more."
+            } else {
+                "Drag a band. Double-click resets it, the wheel nudges it."
+            };
+            ui.label(RichText::new(hint).font(regular(12.5)).color(pal.muted));
+            if !parametric {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let mut sel = if self.settings.eq.bands == 31 { 1 } else { 0 };
                     if widgets::segmented(ui, &pal, "bands", &["10 bands", "31 bands"], &mut sel, self.reduced) {
                         self.settings.eq.bands = if sel == 1 { 31 } else { 10 };
                         self.eq_changed(now);
                     }
-                }
-            });
+                });
+            }
         });
-        let hint = if parametric {
-            "Drag a point to move a filter, scroll over it to change its width, double-click to add, right-click for more."
-        } else {
-            "Drag a band. Double-click resets it, the wheel nudges it."
-        };
-        ui.label(RichText::new(hint).font(regular(12.5)).color(pal.muted));
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
         // The page body fades when switching modes.
         let fade = anim::ease_out_cubic(anim::progress(now, self.mode_since, PAGE_SECS, self.reduced));
@@ -650,126 +710,6 @@ impl EqApp {
         }
     }
 
-    // ------------------------------------------------------------ settings page
-
-    fn settings_page(&mut self, ui: &mut Ui) {
-        let pal = self.pal.clone();
-        let ctx = ui.ctx().clone();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_max_width(760.0);
-            ui.label(RichText::new("Settings").font(semibold(22.0)).color(pal.text));
-
-            widgets::group_label(ui, &pal, "Theme");
-            let themes = self.themes.clone();
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-                for t in &themes {
-                    if theme_tile(ui, &pal, t, t.id == self.settings.theme, self.reduced).clicked() {
-                        self.set_theme(t.id.clone(), &ctx, true);
-                    }
-                }
-            });
-
-            widgets::group_label(ui, &pal, "Look and motion");
-            widgets::card(ui, &pal, |ui| {
-                let mut sel = match self.settings.animations {
-                    Animations::Auto => 0,
-                    Animations::Full => 1,
-                    Animations::Reduced => 2,
-                };
-                let mut motion_changed = false;
-                widgets::row(ui, &pal, "Animations", "Auto follows Windows' Animation effects setting.", |ui| {
-                    motion_changed = widgets::segmented(ui, &pal, "animations", &["Auto", "Full", "Reduced"], &mut sel, self.reduced);
-                });
-                if motion_changed {
-                    self.settings.animations = [Animations::Auto, Animations::Full, Animations::Reduced][sel];
-                    self.reduced = self.settings.reduced_motion();
-                    self.settings.save();
-                    if self.settings.follow_suite {
-                        self.write_suite();
-                    }
-                }
-                widgets::divider(ui, &pal);
-                let desc = if !motion_ui::winprefs::transparency_enabled() {
-                    "Needs Windows' Transparency effects (Settings > Personalization > Colors)."
-                } else if !self.pal.dark {
-                    "Used with dark themes."
-                } else {
-                    "Windows 11's soft Mica backdrop behind the window."
-                };
-                let mut glass = self.settings.glass;
-                let mut glass_changed = false;
-                widgets::row(ui, &pal, "Frosted glass", desc, |ui| {
-                    glass_changed = widgets::toggle(ui, &pal, &mut glass, self.reduced).changed();
-                });
-                if glass_changed {
-                    self.settings.glass = glass;
-                    self.settings.save();
-                    self.apply_backdrop();
-                }
-                widgets::divider(ui, &pal);
-                let mut follow = self.settings.follow_suite;
-                let mut follow_changed = false;
-                widgets::row(ui, &pal, "Match the Motion suite", "Use the theme and motion setting shared by MotionHub and the other Motion apps.", |ui| {
-                    follow_changed = widgets::toggle(ui, &pal, &mut follow, self.reduced).changed();
-                });
-                if follow_changed {
-                    self.settings.follow_suite = follow;
-                    self.settings.save();
-                    if follow {
-                        if let Some(theme) = motion_theme::suite::load().and_then(|s| s.theme) {
-                            if self.themes.iter().any(|x| x.id == theme) {
-                                self.set_theme(theme, &ctx, false);
-                            }
-                        }
-                    }
-                }
-            });
-
-            widgets::group_label(ui, &pal, "Engine");
-            let status = self.engine.status();
-            widgets::card(ui, &pal, |ui| {
-                let (dot, summary, _) = self.status_summary(&status);
-                let ok = dot == pal.success || dot == pal.faint;
-                widgets::row(ui, &pal, "Status", &summary, |ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 5.0, dot);
-                });
-                widgets::divider(ui, &pal);
-                let device = status.device.as_ref().map(|d| d.name.as_str()).unwrap_or("none");
-                widgets::info_row(
-                    ui,
-                    &pal,
-                    "Default playback device",
-                    &format!("{device}: MotionEQ {}", if status.on_device { "is installed on it" } else { "is not installed on it" }),
-                );
-                widgets::divider(ui, &pal);
-                let link = if self.engine.connected() {
-                    format!("Connected: {}", motioneq_ipc::live::live_path().display())
-                } else {
-                    self.engine.live_error.clone().unwrap_or_else(|| "Not connected".into())
-                };
-                widgets::info_row(ui, &pal, "Live link", &link);
-                if !ok || !status.registered {
-                    widgets::divider(ui, &pal);
-                    widgets::info_row(
-                        ui,
-                        &pal,
-                        "Installing the engine",
-                        "Run motioneq-installer in an administrator PowerShell: `install <device>` (add --replace if the device \
-                         already has another effect such as Equalizer APO). A one-click installer comes with MotionHub packaging.",
-                    );
-                }
-            });
-
-            widgets::group_label(ui, &pal, "About");
-            widgets::card(ui, &pal, |ui| {
-                widgets::info_row(ui, &pal, &format!("MotionEQ {}", crate::VERSION), &format!("Settings: {}", Settings::path().display()));
-            });
-            ui.add_space(30.0);
-        });
-    }
-
     // ------------------------------------------------------------ overlays
 
     fn draw_toast(&mut self, ctx: &egui::Context, now: f64) {
@@ -789,10 +729,14 @@ impl EqApp {
         let pal = self.pal.clone();
         let (text, detail, has_undo) = (t.text.clone(), t.detail.clone(), t.undo.is_some());
         if ui::toast(ctx, &pal, &text, &detail, has_undo.then_some("Undo"), appear) {
-            if let Some(before) = self.toast.take().and_then(|t| t.undo) {
-                self.settings.eq = before;
-                self.mode_since = now;
-                self.eq_changed(now);
+            match self.toast.take().and_then(|t| t.undo) {
+                Some(Undo::Eq(before)) => {
+                    self.settings.eq = before;
+                    self.mode_since = now;
+                    self.eq_changed(now);
+                }
+                Some(Undo::RestorePreset(name, eq)) => self.restore_preset(&name, &eq, now),
+                None => {}
             }
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(if appear < 1.0 { 16 } else { 250 }));
@@ -896,6 +840,12 @@ impl eframe::App for EqApp {
         self.follow_suite(&ctx);
         self.step_theme_fade(&ctx, now);
         self.handle_import_input(&ctx, now);
+        self.capture_shortcut(&ctx, now);
+        self.tray_and_window(&ctx, now);
+        let status = self.engine.status();
+        self.follow_device(&status, now);
+        self.poll_install(now);
+        self.poll_export(now);
 
         // Engine feedback: meter and clipping indicator.
         self.live = self.engine.tick(now);
@@ -941,12 +891,17 @@ impl eframe::App for EqApp {
                 let rect = ui.available_rect_before_wrap().translate(vec2(0.0, drift));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| match self.view {
                     View::Eq => self.eq_page(ui, now, dt),
-                    View::Settings => self.settings_page(ui),
+                    View::Settings => self.settings_page(ui, now),
                 });
             });
 
+        self.name_dialog_ui(&ctx, now);
+        self.confirm_ui(&ctx);
         self.draw_toast(&ctx, now);
         self.draw_drop_hint(&ctx);
+        if self.install.is_some() || self.export_rx.is_some() || self.recording.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
 
         // Wake up for the next timed job (save, flush, status, meter decay).
         let mut next: Option<f64> = self.save_at;
@@ -964,6 +919,7 @@ impl eframe::App for EqApp {
 
 impl Drop for EqApp {
     fn drop(&mut self) {
+        self.sync_current_device();
         self.settings.save();
         self.engine.flush_now();
     }

@@ -38,7 +38,102 @@ pub struct Settings {
     pub glass: bool,
     /// Use the theme and motion setting shared in `%APPDATA%\Motion\suite.toml`.
     pub follow_suite: bool,
+    /// The EQ being edited: the current device's.
     pub eq: EqConfig,
+    /// Closing the window keeps MotionEQ in the tray.
+    pub close_to_tray: bool,
+    /// The "still running in the tray" note has been shown once.
+    pub tray_hint_shown: bool,
+    /// Each playback device keeps its own EQ, switched automatically.
+    pub per_device: bool,
+    /// The device `eq` belongs to ("{guid}").
+    pub current_device: Option<String>,
+    /// Every device's EQ, by device GUID.
+    pub devices: std::collections::BTreeMap<String, DeviceProfile>,
+    pub hotkeys: HotkeySettings,
+}
+
+/// One playback device's EQ.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceProfile {
+    pub name: String,
+    pub eq: EqConfig,
+}
+
+impl Default for DeviceProfile {
+    fn default() -> Self {
+        DeviceProfile { name: String::new(), eq: EqConfig::default() }
+    }
+}
+
+/// A global keyboard shortcut, e.g. Ctrl+Alt+E.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shortcut {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+    /// egui's key name, e.g. "E", "PageDown", "F9".
+    pub key: String,
+}
+
+impl Default for Shortcut {
+    fn default() -> Self {
+        Shortcut { ctrl: true, alt: true, shift: false, win: false, key: String::new() }
+    }
+}
+
+impl Shortcut {
+    pub fn new(ctrl: bool, alt: bool, shift: bool, key: &str) -> Self {
+        Shortcut { ctrl, alt, shift, win: false, key: key.to_string() }
+    }
+
+    /// "Ctrl+Alt+E".
+    pub fn label(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        if self.win {
+            parts.push("Win");
+        }
+        let key = match self.key.as_str() {
+            "PageUp" => "Page Up",
+            "PageDown" => "Page Down",
+            "OpenBracket" => "[",
+            "CloseBracket" => "]",
+            k => k,
+        };
+        parts.push(key);
+        parts.join("+")
+    }
+}
+
+/// The global shortcuts (None = off).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeySettings {
+    pub toggle: Option<Shortcut>,
+    pub next_preset: Option<Shortcut>,
+    pub prev_preset: Option<Shortcut>,
+}
+
+impl Default for HotkeySettings {
+    fn default() -> Self {
+        HotkeySettings {
+            toggle: Some(Shortcut::new(true, true, false, "E")),
+            next_preset: Some(Shortcut::new(true, true, false, "PageDown")),
+            prev_preset: Some(Shortcut::new(true, true, false, "PageUp")),
+        }
+    }
 }
 
 /// Graphic sliders or freely placed filters.
@@ -136,6 +231,8 @@ pub struct EqConfig {
     pub bypass: bool,
     /// Clipping protection in the engine.
     pub limiter: bool,
+    /// The preset this EQ came from (None = custom).
+    pub preset: Option<String>,
 }
 
 impl Default for Settings {
@@ -146,6 +243,12 @@ impl Default for Settings {
             glass: true,
             follow_suite: true,
             eq: EqConfig::default(),
+            close_to_tray: true,
+            tray_hint_shown: false,
+            per_device: true,
+            current_device: None,
+            devices: Default::default(),
+            hotkeys: HotkeySettings::default(),
         }
     }
 }
@@ -162,6 +265,7 @@ impl Default for EqConfig {
             auto_preamp: true,
             bypass: false,
             limiter: true,
+            preset: None,
         }
     }
 }
@@ -189,8 +293,24 @@ impl EqConfig {
         }
     }
 
+    /// True when two EQs sound the same (ignores on/off, protection, the
+    /// preset name and UI identities).
+    pub fn same_sound(&self, other: &EqConfig) -> bool {
+        let filters_eq = self.filters.len() == other.filters.len()
+            && self.filters.iter().zip(&other.filters).all(|(a, b)| {
+                a.kind == b.kind && a.freq == b.freq && a.gain == b.gain && a.q == b.q && a.enabled == b.enabled
+            });
+        self.mode == other.mode
+            && self.auto_preamp == other.auto_preamp
+            && (self.auto_preamp || self.preamp_db == other.preamp_db)
+            && match self.mode {
+                EqMode::Graphic => self.bands == other.bands && self.gains() == other.gains(),
+                EqMode::Parametric => filters_eq,
+            }
+    }
+
     /// Fixes lengths and ranges after loading a hand-edited file.
-    fn tidy(&mut self) {
+    pub fn tidy(&mut self) {
         if self.bands != 31 {
             self.bands = 10;
         }
@@ -272,6 +392,9 @@ impl Settings {
             .and_then(|text| toml::from_str(text.trim_start_matches('\u{feff}')).ok())
             .unwrap_or_default();
         s.eq.tidy();
+        for d in s.devices.values_mut() {
+            d.eq.tidy();
+        }
         s
     }
 

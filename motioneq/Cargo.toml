@@ -23,12 +23,33 @@ motion-ui = { path = "../../MotionShared/motion-ui" }
 # eframe/egui 0.37 with the glow backend only, like every Motion app (wgpu costs ~280 MB idle).
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
 serde = { version = "1", features = ["derive"] }
+# serde_json: the preset file format (shareable, like the suite's other JSON).
+serde_json = "1"
 # toml: the settings file format the suite uses.
 toml = "1"
 # raw-window-handle: gets the window's HWND for Mica and the title bar.
 raw-window-handle = "0.6"
 
-# windows: the same Microsoft bindings the suite uses (here: the Open dialog).
+# tray-icon: the system tray icon and menu (same crate and version as MotionHub).
+tray-icon = "0.27"
+
+# windows: the same Microsoft bindings the suite uses (dialogs, tray window,
+# hotkeys, command pipe, start with Windows, running the installer).
 [dependencies.windows]
 version = "0.62"
-features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"]
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]

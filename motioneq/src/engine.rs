@@ -29,6 +29,17 @@ pub struct Status {
     pub active: bool,
     /// Windows' "Audio enhancements" is off for the default device.
     pub enhancements_off: bool,
+    /// Every active playback device, with MotionEQ's state on it.
+    pub devices: Vec<DeviceInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceInfo {
+    pub device: status::PlaybackDevice,
+    pub installed: bool,
+    pub active: bool,
+    /// Another effect in the slot MotionEQ uses (e.g. "EqualizerAPO").
+    pub held_by: Option<String>,
 }
 
 /// What the engine reported since the last frame.
@@ -53,6 +64,9 @@ pub struct Engine {
     wanted: Option<EqSettings>,
     /// Settings last written to the live file.
     sent: Option<EqSettings>,
+    /// Each device's own settings (by "{guid}"), and what was last sent.
+    wanted_devices: std::collections::HashMap<String, EqSettings>,
+    sent_devices: std::collections::HashMap<String, EqSettings>,
     flush_at: Option<f64>,
     last_heartbeat: u32,
     last_beat_at: f64,
@@ -66,6 +80,15 @@ impl Engine {
             let ctx = ctx.clone();
             std::thread::spawn(move || loop {
                 let device = status::default_device();
+                let devices = status::playback_devices()
+                    .into_iter()
+                    .map(|d| DeviceInfo {
+                        installed: status::device_engine(&d.guid) == DeviceEngine::Installed,
+                        active: status::engine_active(&d.guid),
+                        held_by: status::slot_holder(&d.guid),
+                        device: d,
+                    })
+                    .collect();
                 let fresh = Status {
                     checked: true,
                     registered: status::engine_registered(),
@@ -73,6 +96,7 @@ impl Engine {
                     active: device.as_ref().is_some_and(|d| status::engine_active(&d.guid)),
                     enhancements_off: device.as_ref().is_some_and(|d| status::enhancements_disabled(&d.guid)),
                     device,
+                    devices,
                 };
                 let changed = {
                     let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
@@ -83,7 +107,7 @@ impl Engine {
                 if changed {
                     ctx.request_repaint();
                 }
-                std::thread::sleep(Duration::from_millis(1500));
+                std::thread::sleep(Duration::from_millis(1000));
             });
         }
         let mut engine = Engine {
@@ -93,6 +117,8 @@ impl Engine {
             status,
             wanted: None,
             sent: None,
+            wanted_devices: Default::default(),
+            sent_devices: Default::default(),
             flush_at: None,
             last_heartbeat: 0,
             last_beat_at: f64::NEG_INFINITY,
@@ -117,7 +143,9 @@ impl Engine {
             Ok(l) => {
                 self.live = Some(l);
                 self.live_error = None;
-                self.sent = None; // send the current settings to the new file
+                // Send everything to the new file.
+                self.sent = None;
+                self.sent_devices.clear();
             }
             Err(e) => {
                 self.live_error = Some(e);
@@ -132,12 +160,38 @@ impl Engine {
         self.send(now);
     }
 
+    /// A device's own settings: the engine uses them on that device even
+    /// when MotionEQ isn't running. `devices` replaces the whole set; devices
+    /// not in it fall back to the shared settings.
+    pub fn set_devices(&mut self, devices: std::collections::HashMap<String, EqSettings>, now: f64) {
+        if devices != self.wanted_devices {
+            self.wanted_devices = devices;
+            if let Some(live) = &self.live {
+                let keep: Vec<String> = self.wanted_devices.keys().cloned().collect();
+                live.release_slots_except(&keep);
+            }
+            self.sent_devices.retain(|k, _| self.wanted_devices.contains_key(k));
+            self.send(now);
+        }
+    }
+
     fn send(&mut self, now: f64) {
-        let (Some(live), Some(wanted)) = (&self.live, &self.wanted) else { return };
-        if self.sent.as_ref() != Some(wanted) {
-            live.publish(0, wanted);
-            self.sent = Some(*wanted);
-            self.flush_at = Some(now + 1.0);
+        let Some(live) = &self.live else { return };
+        if let Some(wanted) = &self.wanted {
+            if self.sent.as_ref() != Some(wanted) {
+                live.publish(0, wanted);
+                self.sent = Some(*wanted);
+                self.flush_at = Some(now + 1.0);
+            }
+        }
+        for (guid, settings) in &self.wanted_devices {
+            if self.sent_devices.get(guid) != Some(settings) {
+                if let Some(slot) = live.assign_slot(guid) {
+                    live.publish(slot, settings);
+                    self.sent_devices.insert(guid.clone(), *settings);
+                    self.flush_at = Some(now + 1.0);
+                }
+            }
         }
     }
 

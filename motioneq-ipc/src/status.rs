@@ -38,6 +38,57 @@ pub fn default_device() -> Option<Device> {
     }
 }
 
+/// A playback device with its full Windows ID (needed to make it the default).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaybackDevice {
+    /// e.g. `{0.0.0.00000000}.{guid}`.
+    pub id: String,
+    pub guid: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Active playback devices, by name.
+pub fn playback_devices() -> Vec<PlaybackDevice> {
+    use windows::Win32::Media::Audio::DEVICE_STATE_ACTIVE;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED).ok();
+        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return Vec::new();
+        };
+        let default_id = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok().and_then(|d| device_id(&d));
+        let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return Vec::new() };
+        let count = collection.GetCount().unwrap_or(0);
+        let mut out = Vec::new();
+        for i in 0..count {
+            let Ok(dev) = collection.Item(i) else { continue };
+            let Some(id) = device_id(&dev) else { continue };
+            let Some(guid) = crate::endpoint_guid(&id) else { continue };
+            out.push(PlaybackDevice {
+                is_default: default_id.as_deref() == Some(id.as_str()),
+                name: friendly_name(&dev).unwrap_or_else(|| "Playback device".into()),
+                id,
+                guid,
+            });
+        }
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out
+    }
+}
+
+/// The friendly name of whatever other effect holds a device's endpoint
+/// slot (e.g. "EqualizerAPO"), if any.
+pub fn slot_holder(guid: &str) -> Option<String> {
+    let key = format!(r"{}\{guid}\FxProperties", crate::RENDER_KEY);
+    let ours = crate::APO_CLSID.to_ascii_lowercase();
+    let clsid = reg_string(&key, crate::PKEY_FX_ENDPOINT)?.trim().to_string();
+    if clsid.is_empty() || clsid.to_ascii_lowercase().contains(&ours) {
+        return None;
+    }
+    let name = reg_string(&format!(r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{clsid}"), "FriendlyName");
+    Some(name.unwrap_or(clsid))
+}
+
 /// The engine DLL is registered with Windows.
 pub fn engine_registered() -> bool {
     reg_string(&format!(r"SOFTWARE\Classes\CLSID\{}\InprocServer32", crate::APO_CLSID), "").is_some()

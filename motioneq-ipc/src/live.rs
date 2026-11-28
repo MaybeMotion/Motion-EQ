@@ -292,6 +292,43 @@ impl LiveFile {
         s.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
 
+    /// The per-device slot for `endpoint`, setting one up if needed (slots
+    /// 1..). Returns None when all are taken. Publish the device's settings
+    /// to the slot *before* the engine next starts a stream on the device:
+    /// it picks its slot when audio starts.
+    pub fn assign_slot(&self, endpoint: &str) -> Option<usize> {
+        if !self.writable || endpoint.is_empty() {
+            return None;
+        }
+        let shared = self.shared();
+        for (i, s) in shared.slots.iter().enumerate().skip(1) {
+            if read_endpoint(unsafe { &*s.endpoint.get() }).eq_ignore_ascii_case(endpoint) {
+                return Some(i);
+            }
+        }
+        for (i, s) in shared.slots.iter().enumerate().skip(1) {
+            if read_endpoint(unsafe { &*s.endpoint.get() }).is_empty() {
+                unsafe { write_endpoint(&mut *s.endpoint.get(), &endpoint.to_ascii_lowercase()) };
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Frees per-device slots whose device isn't in `keep` (they fall back
+    /// to slot 0).
+    pub fn release_slots_except(&self, keep: &[String]) {
+        if !self.writable {
+            return;
+        }
+        for s in self.shared().slots.iter().skip(1) {
+            let ep = read_endpoint(unsafe { &*s.endpoint.get() });
+            if !ep.is_empty() && !keep.iter().any(|k| k.eq_ignore_ascii_case(&ep)) {
+                unsafe { write_endpoint(&mut *s.endpoint.get(), "") };
+            }
+        }
+    }
+
     /// Asks Windows to write the file to disk now (otherwise it happens
     /// lazily). The app calls this a moment after the last change.
     pub fn flush(&self) {
@@ -466,8 +503,19 @@ mod tests {
         assert!(engine.read_if_changed(0, &mut last, &mut wire));
         assert_eq!(wire.to_settings(), Settings::FLAT);
 
-        // Per-device slot lookup falls back to slot 0.
-        assert_eq!(engine.slot_for("{6206f28f-cb36-45b6-800e-41c64e6546fe}"), 0);
+        // Per-device slot lookup falls back to slot 0...
+        let dev = "{6206f28f-cb36-45b6-800e-41c64e6546fe}";
+        assert_eq!(engine.slot_for(dev), 0);
+        // ...until the app sets one up for the device.
+        let slot = app.assign_slot(dev).unwrap();
+        assert!(slot >= 1);
+        assert_eq!(app.assign_slot(&dev.to_ascii_uppercase()), Some(slot), "same device, same slot");
+        let treble = presets::builtin("Treble").unwrap();
+        app.publish(slot, &treble);
+        assert_eq!(engine.slot_for(dev), slot);
+        assert_eq!(engine.read_now(slot).unwrap().0, treble);
+        app.release_slots_except(&[]);
+        assert_eq!(engine.slot_for(dev), 0);
 
         // Feedback: claim once, find again.
         let i = engine.claim_feedback("{abc}").unwrap();

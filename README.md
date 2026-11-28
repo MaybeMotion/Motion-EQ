@@ -57,6 +57,38 @@ in MotionEQ, or `MotionEQ.exe --import "file.txt"`. Every import (and Reset)
 can be undone from the notice that appears. Lines MotionEQ can't use
 (convolution, channel routing, delays) are listed, never dropped silently.
 
+### Presets, devices, tray, shortcuts (Stage 6)
+
+* **Presets**: the Preset menu on the EQ page. Five built in (Flat, Bass
+  Boost, Vocal, Treble, Loudness) plus your own: save, save as, rename,
+  duplicate, delete (with Undo), export/import as `.json`. Stored in
+  `%APPDATA%\Motion\MotionEQ\presets\`.
+* **Per-device EQ** (on by default): each playback device keeps its own EQ
+  and MotionEQ switches when Windows' default output changes. Each device
+  also gets its own slot in the engine, so the right EQ plays even when
+  MotionEQ isn't running.
+* **Tray**: EQ on/off, presets, output device (makes it Windows' default),
+  start with Windows, Settings, Quit. Closing the window keeps it in the tray.
+* **Shortcuts** (Settings > Shortcuts, recordable): Ctrl+Alt+E on/off,
+  Ctrl+Alt+Page Down / Page Up next/previous preset.
+* **Engine from the app**: Settings > Engine installs, replaces, removes or
+  repairs per device. It explains the one step that needs administrator
+  rights before Windows asks.
+* **Command line** (e.g. MotionLaunch): `MotionEQ.exe --preset "Bass Boost"`,
+  `--toggle`, `--on`, `--off`, `--next-preset`, `--prev-preset`,
+  `--import <file>`, `--settings`, `--background`. A running MotionEQ gets
+  the command over a named pipe.
+
+## Release (MotionHub)
+
+```powershell
+.\tools\package.ps1
+```
+
+Tests, engine self-test, then `dist\`: the zip for GitHub, `SHA256SUMS.txt`,
+`motion-eq.png` for the catalogue's `icons\`, and `catalogue-entry.json`
+(size and SHA-256 filled in) to paste into `catalogue.json`.
+
 ## Engine preset file (Stage 3, now a fallback)
 
 The engine reads `C:\ProgramData\MotionEQ\engine\preset.txt` each time audio

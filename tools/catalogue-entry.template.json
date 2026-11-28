@@ -1,0 +1,36 @@
+    {
+      "id": "motion-eq",
+      "name": "MotionEQ",
+      "category": "Audio",
+      "summary": "A system-wide equaliser with its own audio engine: graphic and parametric EQ, AutoEQ import, a different sound for every device.",
+      "description": "MotionEQ shapes the sound of everything your PC plays. Use the 10 or 31-band graphic EQ, or drag filters around a live response curve in parametric mode. Import AutoEQ headphone corrections and Equalizer APO or Peace files by dropping them on the window or pressing Ctrl+V, save your own presets, and let each pair of headphones or speakers keep its own sound: MotionEQ switches automatically when Windows' output changes.\n\nIt has its own audio engine, written in Rust and running inside Windows Audio with no added delay; no Equalizer APO, Peace or virtual cables needed. It lives in the tray, has global shortcuts, and follows your Motion theme.\n\nOne extra step, unlike the other Motion apps: the first time, open Settings > Engine and press Install next to your device. Windows asks for permission once, because adding an audio effect to a device needs administrator rights. Before uninstalling MotionEQ, use Settings > Engine > Remove everywhere to restore your devices.",
+      "icon": "icons/motion-eq.png",
+      "accent": "#A35CF0",
+      "homepage": "https://github.com/MaybeMotion/Motion-EQ",
+      "min_hub_version": "0.1.0",
+      "latest": {
+        "version": "{VERSION}",
+        "released": "{DATE}",
+        "downloads": {
+          "windows-x64": {
+            "url": "https://github.com/MaybeMotion/Motion-EQ/releases/download/v{VERSION}/MotionEQ-v{VERSION}-windows-x64.zip",
+            "size": {SIZE},
+            "sha256": "{SHA256}",
+            "executable": "MotionEQ.exe"
+          }
+        }
+      },
+      "changelog": [
+        {
+          "version": "{VERSION}",
+          "date": "{DATE}",
+          "notes": [
+            "First release: MotionEQ's own audio engine, graphic (10/31-band) and parametric EQ with a live, draggable curve.",
+            "AutoEQ, Equalizer APO and Peace import (button, drag and drop, Ctrl+V), presets with export, and per-device sound that switches automatically.",
+            "Tray menu, global shortcuts, start with Windows, and a command line for MotionLaunch (--preset, --toggle)."
+          ]
+        }
+      ],
+      "process_names": ["MotionEQ.exe"],
+      "settings_paths": ["%APPDATA%\\Motion\\MotionEQ"]
+    }
