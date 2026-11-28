@@ -59,6 +59,11 @@ dependencies = [
 [[package]]
 name = "motioneq-ipc"
 version = "0.1.0"
+dependencies = [
+ "motioneq-dsp",
+ "windows",
+ "windows-core",
+]
 
 [[package]]
 name = "proc-macro2"

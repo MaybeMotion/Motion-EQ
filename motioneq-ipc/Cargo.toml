@@ -1,9 +1,33 @@
 [package]
 name = "motioneq-ipc"
-description = "What the MotionEQ app, APO and installer share: IDs, names and paths (Stage 2); shared-memory parameter exchange (Stage 4)."
+description = "What the MotionEQ app, APO and installer share: IDs, paths, and the live settings block (a memory-mapped file with a lock-free seqlock)."
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
+[features]
+# Device list and engine status for the app (not needed inside the APO).
+status = [
+    "windows/Win32_Devices_FunctionDiscovery",
+    "windows/Win32_Media_Audio",
+    "windows/Win32_System_Com",
+    "windows/Win32_System_Com_StructuredStorage",
+    "windows/Win32_System_Registry",
+    "windows/Win32_System_Variant",
+    "windows/Win32_UI_Shell_PropertiesSystem",
+]
+
 [dependencies]
+motioneq-dsp = { path = "../motioneq-dsp" }
+windows-core = "0.62"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+]

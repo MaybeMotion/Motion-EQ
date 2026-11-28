@@ -110,8 +110,12 @@ pub fn run(dll: &Path) -> bool {
     let _ = std::fs::remove_file(&log);
     std::env::set_var("MOTIONEQ_APO_LOG", &log);
     // The interface checks expect bit-exact output; the EQ checks pick their
-    // own presets.
+    // own presets. The real live settings file is never touched: tests point
+    // the engine at a scratch path (missing, unless the live test makes it).
     std::env::set_var("MOTIONEQ_APO_PRESET", "Flat");
+    let live = std::env::temp_dir().join("motioneq-selftest-live.bin");
+    let _ = std::fs::remove_file(&live);
+    std::env::set_var("MOTIONEQ_LIVE_FILE", &live);
     match unsafe { exercise(dll, &mut r) } {
         Ok(()) => {
             let text = std::fs::read_to_string(&log).unwrap_or_default();
@@ -124,6 +128,8 @@ pub fn run(dll: &Path) -> bool {
     }
     std::env::remove_var("MOTIONEQ_APO_LOG");
     std::env::remove_var("MOTIONEQ_APO_PRESET");
+    std::env::remove_var("MOTIONEQ_LIVE_FILE");
+    let _ = std::fs::remove_file(&live);
     if r.failures == 0 {
         println!("Self-test passed.");
     } else {
@@ -311,6 +317,50 @@ unsafe fn exercise_loaded(module: windows::Win32::Foundation::HMODULE, r: &mut R
 
         aggregation(&factory, r)?;
         equaliser(&factory, r)?;
+        live_control(&factory, r)?;
+    }
+    Ok(())
+}
+
+/// Stage 4: settings published to the live file reach a running stream.
+unsafe fn live_control(factory: &IClassFactory, r: &mut Report) -> std::result::Result<(), String> {
+    use motioneq_dsp::{presets, response, EqSettings};
+    use motioneq_ipc::live::LiveFile;
+    unsafe {
+        // The app's side: create the (scratch) live file and publish Treble.
+        let app = LiveFile::open(true)?;
+        let treble = presets::builtin("Treble").ok_or("no Treble preset")?;
+        app.publish(0, &treble);
+
+        // A stream starts with whatever is in the live file...
+        let s = open_stream(factory, "Bass Boost", &TestFormat::new(2, 48000.0), 480)?;
+        let measured = measure_gain(&s, 10000.0, 48000.0, 2);
+        let expected = response::total_db(&treble, 10000.0, 48000.0);
+        r.check(
+            (measured - expected).abs() < 0.1,
+            &format!("live: starts with the app's settings ({measured:+.2} dB at 10 kHz)"),
+        );
+
+        // ...and follows changes while it plays.
+        let mut boosted = EqSettings::with_filters(-6.0, &[motioneq_dsp::FilterParams::peak(1000.0, 6.0, 1.0)]);
+        app.publish(0, &boosted);
+        let measured = measure_gain(&s, 1000.0, 48000.0, 2);
+        r.check((measured - 0.0).abs() < 0.1, &format!("live: applies a change mid-stream ({measured:+.2} dB at 1 kHz)"));
+        boosted.bypass = true;
+        app.publish(0, &boosted);
+        let measured = measure_gain(&s, 1000.0, 48000.0, 2);
+        r.check(measured.abs() < 0.01, &format!("live: bypass takes effect ({measured:+.3} dB)"));
+
+        // The engine reports back.
+        let fb = app.find_feedback("unknown").and_then(|i| app.feedback(i));
+        let beats = fb.map(|f| f.heartbeat.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
+        let rate = fb.map(|f| f.sample_rate.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
+        let peak = fb.map(|f| f.peak_milli.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
+        r.check(beats > 100 && rate == 48000 && peak > 0, &format!("live: engine feedback ({beats} blocks, {rate} Hz, peak {peak}/1000)"));
+        let _ = s.config.UnlockForProcess();
+        drop(s);
+        drop(app);
+        std::env::set_var("MOTIONEQ_APO_PRESET", "Flat");
     }
     Ok(())
 }

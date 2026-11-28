@@ -11,11 +11,14 @@
 //! `unlock` while `process` runs, and `process` does nothing while unlocked,
 //! so the two never touch the processor at the same time.
 //!
-//! Stage 3: float streams run the EQ from the preset file (see
-//! `motioneq_ipc::PRESET_FILE`); other formats pass through untouched.
+//! Settings: from the live file the app writes (`motioneq_ipc::live`),
+//! checked once per block and applied with smooth glides; if there's no live
+//! file, from the preset file; if neither, Flat. Float streams run the EQ;
+//! other formats pass through untouched.
 
 use crate::log;
 use motioneq_dsp::{presets, EqSettings, Processor};
+use motioneq_ipc::live::{LiveFile, WireSettings};
 use std::cell::UnsafeCell;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -55,9 +58,23 @@ pub struct Engine {
     channels: AtomicU32,
     /// True when the locked format is 32-bit float, so the EQ can run.
     float32: AtomicBool,
-    /// Written only in `lock` (not locked yet), read only in `process`
+    /// Written only in `lock` (not locked yet), used only in `process`
     /// (locked). See the module notes.
-    processor: UnsafeCell<Option<Box<Processor>>>,
+    rt: UnsafeCell<Rt>,
+}
+
+/// State the real-time path owns while locked.
+struct Rt {
+    processor: Option<Box<Processor>>,
+    live: Option<LiveFile>,
+    /// Which live slot applies to this device.
+    slot: usize,
+    /// The live slot's counter last applied.
+    last_seq: u32,
+    /// Scratch copy of the live settings (kept here, not on the stack).
+    wire: WireSettings,
+    /// This device's feedback record in the live file.
+    feedback: Option<usize>,
 }
 
 impl Engine {
@@ -82,7 +99,14 @@ impl Engine {
             max_frames: AtomicU32::new(0),
             channels: AtomicU32::new(0),
             float32: AtomicBool::new(false),
-            processor: UnsafeCell::new(None),
+            rt: UnsafeCell::new(Rt {
+                processor: None,
+                live: None,
+                slot: 0,
+                last_seq: u32::MAX,
+                wire: WireSettings::from_settings(&EqSettings::FLAT),
+                feedback: None,
+            }),
         }
     }
 
@@ -193,25 +217,49 @@ impl Engine {
         self.max_frames
             .store(input.u32MaxFrameCount.min(output.u32MaxFrameCount), Ordering::Relaxed);
 
-        // Set up the EQ (allocation is fine here: this isn't the audio thread).
+        // Set up the EQ (allocation and file access are fine here: this isn't
+        // the audio thread). SAFETY: not locked, so `process` isn't running.
+        let rt = unsafe { &mut *self.rt.get() };
+        let mut live_note = String::new();
+        if rt.live.is_none() {
+            match LiveFile::open(false) {
+                Ok(l) => {
+                    l.lock_in_memory();
+                    rt.live = Some(l);
+                }
+                Err(e) => live_note = format!(" (no live settings: {e})"),
+            }
+        }
+        let mut source = None;
+        if let Some(l) = rt.live.as_ref().filter(|l| l.is_valid()) {
+            rt.slot = l.slot_for(&cfg.endpoint);
+            if let Some((s, seq)) = l.read_now(rt.slot) {
+                rt.last_seq = seq;
+                source = Some((s, format!("live settings (slot {})", rt.slot)));
+            }
+            rt.feedback = l.claim_feedback(&cfg.endpoint);
+            if let Some(fb) = rt.feedback.and_then(|i| l.feedback(i)) {
+                fb.sample_rate.store(fin.fFramesPerSecond as u32, Ordering::Relaxed);
+                fb.channels.store(fin.dwSamplesPerFrame, Ordering::Relaxed);
+            }
+        }
+        let (settings, preset) = source.unwrap_or_else(load_preset);
+
         let float = fin.guidFormatType == IEEE_FLOAT && fin.dwBytesPerSampleContainer == 4 && fin.dwValidBitsPerSample == 32;
-        let (settings, preset) = load_preset();
         let mode = if float {
             let rate = fin.fFramesPerSecond as f64;
             let channels = fin.dwSamplesPerFrame as usize;
-            // SAFETY: not locked, so `process` isn't using the processor.
-            let slot = unsafe { &mut *self.processor.get() };
-            match slot {
+            match &mut rt.processor {
                 Some(p) => {
                     p.set_format(rate, channels);
                     p.reset();
                     p.apply_now(&settings);
                 }
-                None => *slot = Some(Box::new(Processor::new(rate, channels, &settings))),
+                None => rt.processor = Some(Box::new(Processor::new(rate, channels, &settings))),
             }
-            format!("EQ on: {preset}")
+            format!("EQ on: {preset}{live_note}")
         } else {
-            "pass-through (EQ needs 32-bit float)".to_string()
+            format!("pass-through (EQ needs 32-bit float){live_note}")
         };
         self.float32.store(float, Ordering::Relaxed);
         let mut marker_note = String::new();
@@ -285,9 +333,21 @@ impl Engine {
         output.u32ValidFrameCount = frames;
         output.u32BufferFlags = input.u32BufferFlags;
 
+        // SAFETY: locked, so `lock` isn't touching this state.
+        let Rt { processor, live, slot, last_seq, wire, feedback } = unsafe { &mut *self.rt.get() };
+        let fb = live.as_ref().and_then(|l| feedback.and_then(|i| l.feedback(i)));
+
         if self.float32.load(Ordering::Relaxed) {
-            // SAFETY: locked, so `lock` isn't touching the processor.
-            if let Some(p) = unsafe { (*self.processor.get()).as_mut() } {
+            if let Some(p) = processor.as_mut() {
+                // New settings from the app? (One counter check per block.)
+                if let Some(l) = live.as_ref() {
+                    if l.read_if_changed(*slot, last_seq, wire) {
+                        p.apply(&wire.to_settings());
+                        if let Some(fb) = fb {
+                            fb.applied_seq.store(*last_seq, Ordering::Relaxed);
+                        }
+                    }
+                }
                 let samples = frames as usize * self.channels.load(Ordering::Relaxed) as usize;
                 let buf = unsafe { std::slice::from_raw_parts_mut(dst as *mut f32, samples) };
                 // Silence still runs through the EQ so filter tails and
@@ -297,7 +357,17 @@ impl Engine {
                 if silent && buf.iter().any(|v| *v != 0.0) {
                     output.u32BufferFlags = BUFFER_VALID;
                 }
+                if let Some(fb) = fb {
+                    let stats = p.take_stats();
+                    fb.peak_milli.fetch_max((stats.peak.min(100.0) * 1000.0) as u32, Ordering::Relaxed);
+                    if stats.over_frames > 0 {
+                        fb.over_frames.fetch_add(stats.over_frames, Ordering::Relaxed);
+                    }
+                }
             }
+        }
+        if let Some(fb) = fb {
+            fb.heartbeat.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
