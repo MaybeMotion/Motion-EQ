@@ -1,0 +1,21 @@
+[package]
+name = "motioneq-dsp"
+description = "MotionEQ's audio engine: biquad filters, smooth parameter ramps, limiter and frequency response. Pure Rust, no Windows code."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[features]
+# Only the WAV test tool needs a dependency; the library itself has none, so
+# the APO DLL that links it stays small and free of surprises.
+cli = ["dep:hound"]
+
+[dependencies]
+# hound: small, well-known WAV reader/writer (used by the motioneq-wav tool only).
+hound = { version = "3.5", optional = true }
+
+[[bin]]
+name = "motioneq-wav"
+path = "src/bin/motioneq-wav.rs"
+required-features = ["cli"]

@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+# Stage 1: the DSP library only. Later stages add motioneq-apo, motioneq-ipc,
+# motioneq (the app) and motioneq-installer. The shared look (motion-theme,
+# motion-ui) lives next to this repo in Desktop\MotionShared.
+members = ["motioneq-dsp"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Louis B"]
+rust-version = "1.80"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+# Unlike the other Motion apps this stays "unwind": the APO DLL catches every
+# panic at the COM boundary and falls back to passing audio through. With
+# "abort" a bug would take down audiodg.exe and all system sound with it.
+panic = "unwind"
+strip = true
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# DSP tests run real audio through the filters; keep them quick in debug.
+[profile.dev.package.motioneq-dsp]
+opt-level = 2
+
+[profile.test.package.motioneq-dsp]
+opt-level = 2
