@@ -570,21 +570,30 @@ impl EqApp {
             });
         });
         ui.horizontal(|ui| {
-            let hint = if parametric {
+            let hint = if parametric && self.settings.param_sliders {
+                "One slider per filter: drag for gain, click to edit type, frequency and Q below. Right-click for more."
+            } else if parametric {
                 "Drag a point to move a filter, scroll over it to change its width, double-click to add, right-click for more."
             } else {
                 "Drag a band. Double-click resets it, the wheel nudges it."
             };
             ui.label(RichText::new(hint).font(regular(12.5)).color(pal.muted));
-            if !parametric {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if parametric {
+                    let mut sel = if self.settings.param_sliders { 1 } else { 0 };
+                    if widgets::segmented(ui, &pal, "pview", &["Curve", "Sliders"], &mut sel, self.reduced) {
+                        self.settings.param_sliders = sel == 1;
+                        self.mode_since = now;
+                        self.save_at = Some(now + SAVE_DELAY);
+                    }
+                } else {
                     let mut sel = if self.settings.eq.bands == 31 { 1 } else { 0 };
                     if widgets::segmented(ui, &pal, "bands", &["10 bands", "31 bands"], &mut sel, self.reduced) {
                         self.settings.eq.bands = if sel == 1 { 31 } else { 10 };
                         self.eq_changed(now);
                     }
-                });
-            }
+                }
+            });
         });
         ui.add_space(10.0);
 
@@ -611,7 +620,13 @@ impl EqApp {
                     ui.set_min_size(vec2(width - 34.0, graph_h - 20.0));
                     if parametric {
                         let reduced = self.reduced;
-                        if self.parametric.graph(ui, &pal, reduced, &mut self.settings.eq.filters, bypass_t, now, dt) {
+                        let filters = &mut self.settings.eq.filters;
+                        let changed = if self.settings.param_sliders {
+                            self.parametric.sliders(ui, &pal, reduced, filters, bypass_t, now, dt)
+                        } else {
+                            self.parametric.graph(ui, &pal, reduced, filters, bypass_t, now, dt)
+                        };
+                        if changed {
                             self.eq_changed(now);
                         }
                     } else {

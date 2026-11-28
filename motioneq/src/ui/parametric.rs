@@ -44,6 +44,9 @@ pub struct ParametricView {
     dragging: Option<(u32, egui::Vec2)>,
     points: HashMap<u32, Point>,
     hovered: Option<u32>,
+    /// Slider view: knob heights (points), gliding like the graphic EQ's.
+    knobs: HashMap<u32, Follow>,
+    slider_drag: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -385,6 +388,239 @@ impl ParametricView {
         }
 
         if moving || popping || self.dragging.is_some() {
+            ui.ctx().request_repaint();
+        }
+        changed
+    }
+
+    /// The same filters as vertical sliders (one per filter, ordered by
+    /// frequency): drag for gain, double-click resets to 0 dB, the wheel
+    /// nudges; click any column to edit its type, frequency and Q below.
+    /// Low/high pass and notch have no gain, so their column has no knob.
+    /// Returns true when a filter changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sliders(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        reduced: bool,
+        filters: &mut Vec<ParamFilter>,
+        bypass_t: f32,
+        now: f64,
+        dt: f32,
+    ) -> bool {
+        let _ = now;
+        let rect = ui.available_rect_before_wrap();
+        let bg = ui.allocate_rect(rect, Sense::click());
+        let painter = ui.painter_at(rect);
+        let dim = 1.0 - 0.55 * bypass_t;
+        let mut changed = false;
+
+        const S_LEFT: f32 = 42.0;
+        const S_BOTTOM: f32 = 44.0;
+        const S_TOP: f32 = 22.0;
+        let plot = Rect::from_min_max(pos2(rect.left() + S_LEFT, rect.top() + S_TOP), pos2(rect.right() - 6.0, rect.bottom() - S_BOTTOM));
+        let half = plot.height() / 2.0;
+        let zero_y = plot.center().y;
+        let y_of = |db: f32| zero_y - db.clamp(-VIEW_DB, VIEW_DB) / VIEW_DB * half;
+        let db_of = |y: f32| ((zero_y - y) / half * VIEW_DB).clamp(-VIEW_DB, VIEW_DB);
+
+        for db in [18.0, 12.0, 6.0, 0.0, -6.0, -12.0, -18.0] {
+            let y = y_of(db);
+            let stroke = if db == 0.0 { Stroke::new(1.0, mix(pal.border, pal.text, 0.18)) } else { Stroke::new(1.0, pal.border) };
+            painter.hline(plot.x_range(), y, stroke);
+            let label = if db == 0.0 { "0".to_string() } else if db > 0.0 { format!("+{db:.0}") } else { format!("\u{2212}{:.0}", -db) };
+            caption(&painter, pal, pos2(rect.left() + S_LEFT - 12.0, y), Align2::RIGHT_CENTER, &label);
+        }
+
+        self.knobs.retain(|id, _| filters.iter().any(|f| f.id == *id));
+        if filters.is_empty() {
+            painter.text(plot.center() - vec2(0.0, 14.0), Align2::CENTER_CENTER, "No filters yet", semibold(15.0), pal.muted);
+            painter.text(
+                plot.center() + vec2(0.0, 12.0),
+                Align2::CENTER_CENTER,
+                "Add one below, or import an AutoEQ / Equalizer APO file",
+                regular(12.5),
+                pal.faint,
+            );
+            return false;
+        }
+
+        // Columns ordered by frequency; at most ~110 points wide, centred.
+        let mut order: Vec<usize> = (0..filters.len()).collect();
+        order.sort_by(|a, b| filters[*a].freq.total_cmp(&filters[*b].freq));
+        let n = order.len();
+        let col_w = (plot.width() / n as f32).min(110.0);
+        let left = plot.center().x - col_w * n as f32 / 2.0;
+        let col_x = |i: usize| left + (i as f32 + 0.5) * col_w;
+
+        let mut hovered: Option<u32> = None;
+        let mut remove: Option<u32> = None;
+        for (col, &idx) in order.iter().enumerate() {
+            let id = filters[idx].id;
+            let x = col_x(col);
+            let area = Rect::from_x_y_ranges(x - col_w / 2.0..=x + col_w / 2.0, plot.top() - 10.0..=rect.bottom() - 4.0);
+            let resp = ui.interact(area, egui::Id::unique(("pslider", id)), Sense::click_and_drag());
+            if resp.hovered() || resp.dragged() {
+                hovered = Some(id);
+            }
+            if resp.clicked() || resp.drag_started() {
+                self.selected = Some(id);
+            }
+            if resp.drag_started() {
+                self.slider_drag = Some(id);
+            }
+            let f = &mut filters[idx];
+            if f.kind.uses_gain() {
+                if resp.double_clicked() {
+                    if f.gain != 0.0 {
+                        f.gain = 0.0;
+                        changed = true;
+                    }
+                } else if resp.dragged() || (resp.clicked() && !resp.double_clicked()) {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        let g = snap_gain(db_of(p.y));
+                        if f.gain != g {
+                            f.gain = g;
+                            changed = true;
+                        }
+                    }
+                }
+                if resp.hovered() && !resp.dragged() {
+                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll.abs() > 0.5 {
+                        f.gain = snap_gain((f.gain + scroll.signum() * 0.5).clamp(-VIEW_DB, VIEW_DB));
+                        self.selected = Some(id);
+                        changed = true;
+                    }
+                }
+            }
+            if resp.drag_stopped() {
+                self.slider_drag = None;
+            }
+            let mut menu_changed = false;
+            resp.context_menu(|ui| {
+                self.selected = Some(id);
+                ui.set_min_width(170.0);
+                for k in Kind::ALL {
+                    if ui.radio(f.kind == k, k.name()).clicked() && f.kind != k {
+                        f.kind = k;
+                        menu_changed = true;
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button(if f.enabled { "Turn off" } else { "Turn on" }).clicked() {
+                    f.enabled = !f.enabled;
+                    menu_changed = true;
+                    ui.close();
+                }
+                if ui.button("Delete").clicked() {
+                    remove = Some(id);
+                    ui.close();
+                }
+            });
+            changed |= menu_changed;
+            let _ = resp.on_hover_cursor(if filters[idx].kind.uses_gain() { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::PointingHand });
+        }
+        if let Some(id) = remove {
+            filters.retain(|f| f.id != id);
+            changed = true;
+            self.selected = None;
+            return changed;
+        }
+        if bg.clicked() && hovered.is_none() {
+            self.selected = None;
+        }
+        if let Some(sel) = self.selected {
+            if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Delete)) {
+                filters.retain(|f| f.id != sel);
+                self.selected = None;
+                return true;
+            }
+        }
+
+        // Draw.
+        let track_col = mix(pal.surface, pal.text, 0.10);
+        let mut moving = false;
+        for (col, &idx) in order.iter().enumerate() {
+            let f = &filters[idx];
+            let x = col_x(col);
+            let sel = Some(f.id) == self.selected;
+            let hot = hovered == Some(f.id) || self.slider_drag == Some(f.id);
+            let h = ui.ctx().animate_bool_with_time(egui::Id::unique(("ps-hot", f.id)), hot, if reduced { 0.0 } else { 0.14 });
+            let s = ui.ctx().animate_bool_with_time(egui::Id::unique(("ps-sel", f.id)), sel, if reduced { 0.0 } else { 0.18 });
+            let alpha = if f.enabled { dim } else { 0.45 * dim };
+
+            // Column highlight: hover, and a stronger accent tint when selected.
+            let hl = Rect::from_center_size(pos2(x, (plot.top() - 10.0 + rect.bottom() - 4.0) / 2.0), vec2((col_w - 8.0).clamp(14.0, 70.0), rect.bottom() - plot.top() + 6.0));
+            if h > 0.01 || s > 0.01 {
+                let fill = mix(pal.selection.gamma_multiply(h), pal.accent.gamma_multiply(0.14), s);
+                painter.rect_filled(hl, CornerRadius::same(12), fill);
+            }
+
+            let track = Rect::from_center_size(pos2(x, plot.center().y), vec2(4.0, plot.height()));
+            painter.rect_filled(track, CornerRadius::same(2), track_col.gamma_multiply(alpha));
+            if f.kind.uses_gain() {
+                let target = y_of(f.gain);
+                let k = self.knobs.entry(f.id).or_default();
+                if self.slider_drag == Some(f.id) {
+                    k.snap(target);
+                } else {
+                    moving |= k.update(target, dt, reduced);
+                }
+                let ky = k.value;
+                let fill = Rect::from_x_y_ranges(track.x_range(), zero_y.min(ky)..=zero_y.max(ky));
+                painter.rect_filled(fill, CornerRadius::same(2), pal.accent.gamma_multiply(alpha));
+                let r = 8.0 + 2.0 * h.max(s);
+                let knob = pos2(x, ky);
+                painter.circle_filled(knob + vec2(0.0, 1.5), r + 1.0, Color32::from_black_alpha((60.0 * alpha) as u8));
+                painter.circle_filled(knob, r, if sel { pal.accent.gamma_multiply(alpha) } else { mix(Color32::WHITE, pal.surface, 1.0 - dim).gamma_multiply(alpha.max(0.5)) });
+                painter.circle_stroke(knob, r, Stroke::new(2.0, pal.accent.gamma_multiply(alpha)));
+            } else {
+                // No gain: a small tag in the middle instead of a knob.
+                let tag = Rect::from_center_size(pos2(x, zero_y), vec2((col_w - 14.0).clamp(26.0, 48.0), 20.0));
+                painter.rect_filled(tag, CornerRadius::same(10), mix(widgets::card_fill(pal), pal.accent, 0.15 + 0.35 * s).gamma_multiply(alpha.max(0.5)));
+                painter.rect_stroke(tag, CornerRadius::same(10), Stroke::new(1.5, pal.accent.gamma_multiply(alpha)), egui::StrokeKind::Inside);
+                painter.text(tag.center(), Align2::CENTER_CENTER, short_kind(f.kind), semibold(10.5), pal.text.gamma_multiply(alpha.max(0.6)));
+            }
+
+            // Labels: number and type, then frequency.
+            let number = idx + 1;
+            let label_col = if sel || h > 0.5 { pal.text } else { pal.muted };
+            painter.text(
+                pos2(x, rect.bottom() - S_BOTTOM + 14.0),
+                Align2::CENTER_CENTER,
+                format!("{number} {}", short_kind(f.kind)),
+                semibold(if col_w < 40.0 { 10.0 } else { 11.5 }),
+                label_col.gamma_multiply(alpha.max(0.6)),
+            );
+            painter.text(
+                pos2(x, rect.bottom() - S_BOTTOM + 30.0),
+                Align2::CENTER_CENTER,
+                freq_short(f.freq),
+                regular(if col_w < 40.0 { 10.0 } else { 11.0 }),
+                pal.faint.gamma_multiply(alpha.max(0.6)),
+            );
+        }
+
+        // Value pill for the hovered/dragged slider.
+        if let Some(id) = self.slider_drag.or(hovered) {
+            if let Some((col, &idx)) = order.iter().enumerate().find(|(_, i)| filters[**i].id == id) {
+                let f = &filters[idx];
+                let mut text = format!("{} · {}", f.kind.name(), freq_text(f.freq));
+                if f.kind.uses_gain() {
+                    text.push_str(&format!(" · {}", db_text(f.gain)));
+                }
+                text.push_str(&format!(" · Q {:.2}", f.q));
+                let ky = if f.kind.uses_gain() { self.knobs.get(&id).map(|k| k.value).unwrap_or(zero_y) } else { zero_y };
+                let above = ky - 30.0 > rect.top();
+                let at = pos2(col_x(col).clamp(plot.left() + 110.0, plot.right() - 110.0), if above { ky - 28.0 } else { ky + 28.0 });
+                value_pill(&painter, pal, at, &text, 1.0);
+            }
+        }
+
+        if moving || self.slider_drag.is_some() {
             ui.ctx().request_repaint();
         }
         changed

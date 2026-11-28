@@ -51,6 +51,8 @@ pub struct Settings {
     /// Every device's EQ, by device GUID.
     pub devices: std::collections::BTreeMap<String, DeviceProfile>,
     pub hotkeys: HotkeySettings,
+    /// Parametric EQ shown as sliders (one per filter) instead of the curve.
+    pub param_sliders: bool,
 }
 
 /// One playback device's EQ.
@@ -249,6 +251,7 @@ impl Default for Settings {
             current_device: None,
             devices: Default::default(),
             hotkeys: HotkeySettings::default(),
+            param_sliders: false,
         }
     }
 }
