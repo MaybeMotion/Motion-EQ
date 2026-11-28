@@ -35,6 +35,9 @@ USAGE
 <device> is the number from `list`, `default`, or part of the device's GUID.
 
 OPTIONS
+  --replace      if the device's endpoint-effect slot already holds another effect
+                 (e.g. Equalizer APO), swap it for MotionEQ. The original is backed
+                 up and put back exactly when you uninstall MotionEQ.
   --no-restart   don't restart Windows Audio afterwards (changes apply after a restart)
   --dll PATH     use this engine DLL instead of the one next to this program
 ";
@@ -53,6 +56,7 @@ fn main() -> ExitCode {
 
 struct Opts {
     dry_run: bool,
+    replace: bool,
     restart: bool,
     all: bool,
     dll: Option<PathBuf>,
@@ -64,11 +68,12 @@ fn run(args: &[String]) -> Result<(), String> {
         print!("{HELP}");
         return Ok(());
     };
-    let mut o = Opts { dry_run: false, restart: true, all: false, dll: None, positional: Vec::new() };
+    let mut o = Opts { dry_run: false, replace: false, restart: true, all: false, dll: None, positional: Vec::new() };
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--dry-run" => o.dry_run = true,
+            "--replace" => o.replace = true,
             "--no-restart" => o.restart = false,
             "--all" => o.all = true,
             "--dll" => {
@@ -152,7 +157,7 @@ fn print_devices() -> Result<(), String> {
         println!("  [{}] {}", n + 1, describe(dev));
         println!("      {}", dev.guid);
         let values = registry::read_fx(&dev.guid).ok().flatten();
-        let line = match registry::plan(values.as_deref()) {
+        let line = match registry::plan(values.as_deref(), false) {
             Plan::AlreadyInstalled => {
                 if system::engine_active(&dev.guid) {
                     "MotionEQ installed - engine running".to_string()
@@ -161,7 +166,8 @@ fn print_devices() -> Result<(), String> {
                 }
             }
             Plan::WriteEndpointSlot => "MotionEQ not installed - can be installed".to_string(),
-            Plan::Blocked(why) => format!("can't install yet: {why}"),
+            Plan::ReplaceEndpointSlot { .. } => unreachable!("only with --replace"),
+            Plan::Blocked(why) => format!("not installed: {why}"),
         };
         println!("      {line}");
         if registry::enhancements_disabled(&dev.guid) {
@@ -207,17 +213,26 @@ fn install(which: &str, o: &Opts) -> Result<(), String> {
     let list = devices::list()?;
     let dev = devices::pick(&list, which)?;
     let values = registry::read_fx(&dev.guid).map_err(|e| format!("can't read the device's effect settings: {e}"))?;
-    let plan = registry::plan(values.as_deref());
+    let plan = registry::plan(values.as_deref(), o.replace);
+    let writes = matches!(plan, Plan::WriteEndpointSlot | Plan::ReplaceEndpointSlot { .. });
 
     println!("Device: {}", describe(dev));
     println!("        {}", dev.guid);
     match &plan {
-        Plan::Blocked(why) => return Err(format!("MotionEQ can't be installed on this device yet: {why}.")),
+        Plan::Blocked(why) => return Err(format!("MotionEQ wasn't installed on this device: {why}.")),
         Plan::AlreadyInstalled => println!("MotionEQ is already on this device; checking the engine files."),
         Plan::WriteEndpointSlot => {
             println!("Change: HKLM\\{}", registry::fx_path(&dev.guid));
             println!("        set \"{PKEY_FX_ENDPOINT}\" = \"{APO_CLSID}\"  (endpoint effect slot, currently empty)");
             println!("        every other value stays exactly as it is");
+        }
+        Plan::ReplaceEndpointSlot { clsid, name } => {
+            println!("Change: HKLM\\{}", registry::fx_path(&dev.guid));
+            println!("        set \"{PKEY_FX_ENDPOINT}\" = \"{APO_CLSID}\"");
+            println!("        replacing {name} {clsid} in the endpoint effect slot");
+            println!("        every other value stays exactly as it is");
+            println!("Note:   while MotionEQ is on this device, {name}'s processing in that slot stops.");
+            println!("        Uninstalling MotionEQ puts {name} back exactly as it was.");
         }
     }
     if registry::enhancements_disabled(&dev.guid) {
@@ -233,7 +248,7 @@ fn install(which: &str, o: &Opts) -> Result<(), String> {
         println!("  - save this device's current settings to {}", state::backup_path(&dev.guid).display());
         println!("  - write {}", motioneq_ipc::EMERGENCY_REG_FILE);
         println!("  - restart Windows Audio (sound stops for a second or two)");
-        if plan == Plan::WriteEndpointSlot {
+        if writes {
             println!("\nThe restore file for this device would contain:");
             let preview = registry::reg_restore_section(
                 &dev.guid,
@@ -260,7 +275,7 @@ fn install(which: &str, o: &Opts) -> Result<(), String> {
     println!("Registered the engine with the audio system");
     system::prepare_data_dirs()?;
 
-    if plan == Plan::WriteEndpointSlot {
+    if writes {
         let backup = state::DeviceBackup {
             format: 1,
             guid: dev.guid.clone(),
@@ -340,7 +355,7 @@ fn uninstall(o: &Opts) -> Result<(), String> {
             None => {
                 // No backup (e.g. it was deleted): just take MotionEQ out of the slot.
                 let values = registry::read_fx(&d.guid).ok().flatten().unwrap_or_default();
-                if registry::plan(Some(&values)) == Plan::AlreadyInstalled {
+                if registry::plan(Some(&values), false) == Plan::AlreadyInstalled {
                     registry::restore_values(&d.guid, &[], &[PKEY_FX_ENDPOINT.to_string()])
                         .map_err(|e| format!("couldn't remove MotionEQ from {}: {e}", d.name))?;
                     println!("Removed MotionEQ from {} (no backup was found; the slot is now empty)", d.name);
@@ -389,8 +404,25 @@ fn repair(o: &Opts) -> Result<(), String> {
     st.dll = dll.display().to_string();
     for d in &st.devices {
         let values = registry::read_fx(&d.guid).map_err(|e| e.to_string())?;
-        match registry::plan(values.as_deref()) {
+        // If the effect MotionEQ swapped out has put itself back (e.g. an
+        // Equalizer APO update), take the slot again but keep the original
+        // backup, which still describes the device before MotionEQ.
+        let backup = state::load_backup(&d.guid);
+        let slot_now = values
+            .as_deref()
+            .and_then(|v| registry::find(v, PKEY_FX_ENDPOINT))
+            .and_then(|v| v.text());
+        let replaced_before = backup
+            .as_ref()
+            .and_then(|b| registry::find(&b.fx_properties, PKEY_FX_ENDPOINT))
+            .and_then(|v| v.text());
+        let original_came_back = slot_now.is_some() && slot_now == replaced_before;
+        match registry::plan(values.as_deref(), original_came_back) {
             Plan::AlreadyInstalled => println!("{}: fine", d.name),
+            Plan::ReplaceEndpointSlot { name, .. } => {
+                registry::write_endpoint_slot(&d.guid).map_err(|e| e.to_string())?;
+                println!("{}: {name} had taken the slot back; MotionEQ put back (original backup kept)", d.name);
+            }
             Plan::WriteEndpointSlot => {
                 // Windows or a driver update reset the device: back up its new
                 // state (the old backup moves to history) and re-apply.

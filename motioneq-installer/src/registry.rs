@@ -113,13 +113,16 @@ pub fn equalizer_apo_path() -> Option<String> {
 pub enum Plan {
     /// Write MotionEQ into the empty endpoint-effect slot.
     WriteEndpointSlot,
+    /// Swap another endpoint effect out for MotionEQ (only with --replace).
+    /// The original is backed up and put back on uninstall.
+    ReplaceEndpointSlot { clsid: String, name: String },
     /// MotionEQ is already there.
     AlreadyInstalled,
     /// Not supported in Stage 2 (reason shown to the user).
     Blocked(String),
 }
 
-pub fn plan(values: Option<&[RawValue]>) -> Plan {
+pub fn plan(values: Option<&[RawValue]>, allow_replace: bool) -> Plan {
     let Some(values) = values else {
         return Plan::Blocked("the device has no FxProperties key (no effect support); not supported yet".into());
     };
@@ -139,10 +142,14 @@ pub fn plan(values: Option<&[RawValue]>) -> Plan {
         if text.to_ascii_lowercase().contains(&ours) {
             return Plan::AlreadyInstalled;
         }
+        let clsid = text.trim().to_string();
+        let name = apo_name(&clsid).unwrap_or_else(|| "unknown effect".into());
+        if allow_replace {
+            return Plan::ReplaceEndpointSlot { clsid, name };
+        }
         return Plan::Blocked(format!(
-            "it already has an endpoint effect: {} ({}); chaining with it comes in a later stage",
-            text.trim(),
-            apo_name(text.trim()).unwrap_or_else(|| "unknown".into())
+            "its endpoint-effect slot holds {name} ({clsid}). Add --replace to swap it for MotionEQ \
+             (backed up, and put back when you uninstall MotionEQ)"
         ));
     }
     Plan::WriteEndpointSlot
@@ -327,10 +334,16 @@ mod tests {
 
     #[test]
     fn plans() {
-        assert_eq!(plan(Some(&[sz("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5", "{C9453E73}")])), Plan::WriteEndpointSlot);
-        assert_eq!(plan(Some(&[sz(PKEY_FX_ENDPOINT, APO_CLSID)])), Plan::AlreadyInstalled);
-        assert!(matches!(plan(Some(&[sz(PKEY_FX_ENDPOINT, "{EC1CC9CE-FAED-4822-828A-82A81A6F018F}")])), Plan::Blocked(_)));
-        assert!(matches!(plan(None), Plan::Blocked(_)));
+        assert_eq!(plan(Some(&[sz("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5", "{C9453E73}")]), false), Plan::WriteEndpointSlot);
+        assert_eq!(plan(Some(&[sz(PKEY_FX_ENDPOINT, APO_CLSID)]), false), Plan::AlreadyInstalled);
+        let other = [sz(PKEY_FX_ENDPOINT, "{EC1CC9CE-FAED-4822-828A-82A81A6F018F}")];
+        assert!(matches!(plan(Some(&other), false), Plan::Blocked(_)));
+        assert!(matches!(plan(Some(&other), true), Plan::ReplaceEndpointSlot { .. }));
+        assert!(matches!(plan(None, true), Plan::Blocked(_)));
+
+        // Uninstall after a replace puts the original effect back.
+        let s = reg_restore_section("{g}", &other, &[PKEY_FX_ENDPOINT.into()]);
+        assert!(s.contains("=\"{EC1CC9CE-FAED-4822-828A-82A81A6F018F}\""), "{s}");
     }
 
     #[test]

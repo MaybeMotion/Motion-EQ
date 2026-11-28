@@ -53,7 +53,7 @@ Try these in order. Each one is enough on its own.
 |---|---|---|
 | Engine DLL | `C:\Program Files\MotionEQ\MotionEQ.Apo.dll` | uninstall (deleted, or at the next restart if it's still loaded) |
 | COM + APO registration | `HKLM\SOFTWARE\Classes\CLSID\{A79D7325-…}` and `HKLM\SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{A79D7325-…}` | uninstall, or the emergency file |
-| One value per chosen device | `…\Render\{device}\FxProperties`, value `{d04e05a6-…},7` (the endpoint-effect slot, only when it was empty) | uninstall restores the original, or the emergency file |
+| One value per chosen device | `…\Render\{device}\FxProperties`, value `{d04e05a6-…},7` (the endpoint-effect slot: when empty, or with `--replace` when it held another effect such as Equalizer APO) | uninstall restores the original (Equalizer APO comes back exactly), or the emergency file |
 | Backups, log, install record | `C:\ProgramData\MotionEQ\` | kept after uninstall (backups move to `backup\history`) |
 
 MotionEQ never takes ownership of, or changes permissions on, system
