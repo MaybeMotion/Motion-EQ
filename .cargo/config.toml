@@ -1,0 +1,5 @@
+# Link the C runtime statically. The APO is loaded into audiodg.exe, which
+# must never fail to find VCRUNTIME140.dll; the app and installer also stay
+# single self-contained executables.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

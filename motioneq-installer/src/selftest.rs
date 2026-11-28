@@ -1,0 +1,282 @@
+//! Loads the APO DLL into this (ordinary) process and drives it the way the
+//! audio engine does: class factory, interfaces, Initialize, format checks,
+//! LockForProcess, APOProcess, UnlockForProcess. Nothing is registered and
+//! system audio is not touched. `install` refuses to continue if this fails.
+
+use std::ffi::c_void;
+use std::mem::ManuallyDrop;
+use std::path::Path;
+use std::time::Instant;
+use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, FreeLibrary};
+use windows::Win32::Media::Audio::Apo::*;
+use windows::Win32::Media::Audio::WAVEFORMATEX;
+use windows::Win32::System::Com::{CoTaskMemFree, IClassFactory};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_core::{implement, Interface, Ref, Result, BOOL, GUID, HRESULT, HSTRING};
+
+type GetClassObject = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+
+const CLSID: GUID = GUID::from_u128(motioneq_ipc::APO_CLSID_U128);
+const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+/// A stand-in for the audio engine's format object.
+#[implement(IAudioMediaType)]
+struct TestFormat {
+    format: UNCOMPRESSEDAUDIOFORMAT,
+    wave: WAVEFORMATEX,
+}
+
+impl TestFormat {
+    fn new(channels: u32, rate: f32) -> IAudioMediaType {
+        let wave = WAVEFORMATEX {
+            wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
+            nChannels: channels as u16,
+            nSamplesPerSec: rate as u32,
+            nAvgBytesPerSec: rate as u32 * channels * 4,
+            nBlockAlign: (channels * 4) as u16,
+            wBitsPerSample: 32,
+            cbSize: 0,
+        };
+        TestFormat {
+            format: UNCOMPRESSEDAUDIOFORMAT {
+                guidFormatType: IEEE_FLOAT,
+                dwSamplesPerFrame: channels,
+                dwBytesPerSampleContainer: 4,
+                dwValidBitsPerSample: 32,
+                fFramesPerSecond: rate,
+                dwChannelMask: 3,
+            },
+            wave,
+        }
+        .into()
+    }
+}
+
+impl IAudioMediaType_Impl for TestFormat_Impl {
+    fn IsCompressedFormat(&self) -> Result<BOOL> {
+        Ok(false.into())
+    }
+    fn IsEqual(&self, _other: Ref<IAudioMediaType>) -> Result<u32> {
+        Ok(0)
+    }
+    fn GetAudioFormat(&self) -> *mut WAVEFORMATEX {
+        &self.wave as *const _ as *mut _
+    }
+    fn GetUncompressedAudioFormat(&self, out: *mut UNCOMPRESSEDAUDIOFORMAT) -> Result<()> {
+        unsafe { out.write(self.format) };
+        Ok(())
+    }
+}
+
+/// The raw bytes of an init structure, as the audio engine passes them.
+fn as_bytes<T>(value: &T) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(value as *const T as *const u8, std::mem::size_of::<T>()) }
+}
+
+struct Report {
+    failures: usize,
+}
+
+impl Report {
+    fn check(&mut self, ok: bool, what: &str) {
+        println!("  [{}] {what}", if ok { "ok" } else { "FAIL" });
+        if !ok {
+            self.failures += 1;
+        }
+    }
+}
+
+pub fn run(dll: &Path) -> bool {
+    println!("Self-test of {}", dll.display());
+    let mut r = Report { failures: 0 };
+    match unsafe { exercise(dll, &mut r) } {
+        Ok(()) => {}
+        Err(e) => r.check(false, &format!("stopped early: {e}")),
+    }
+    if r.failures == 0 {
+        println!("Self-test passed.");
+    } else {
+        println!("Self-test FAILED ({} problem(s)). Nothing was installed.", r.failures);
+    }
+    r.failures == 0
+}
+
+unsafe fn exercise(dll: &Path, r: &mut Report) -> std::result::Result<(), String> {
+    let module = unsafe { LoadLibraryW(&HSTRING::from(dll.as_os_str())) }.map_err(|e| format!("can't load the DLL: {e}"))?;
+    let result = unsafe { exercise_loaded(module, r) };
+    // The DLL says it can never be unloaded, but this process exits soon
+    // anyway; FreeLibrary just drops our reference.
+    unsafe {
+        let _ = FreeLibrary(module);
+    }
+    result
+}
+
+unsafe fn exercise_loaded(module: windows::Win32::Foundation::HMODULE, r: &mut Report) -> std::result::Result<(), String> {
+    let proc = unsafe { GetProcAddress(module, windows_core::s!("DllGetClassObject")) };
+    r.check(proc.is_some(), "exports DllGetClassObject");
+    r.check(
+        unsafe { GetProcAddress(module, windows_core::s!("DllCanUnloadNow")) }.is_some(),
+        "exports DllCanUnloadNow",
+    );
+    let get: GetClassObject = unsafe { std::mem::transmute(proc.ok_or("no DllGetClassObject")?) };
+
+    // Wrong class ID is refused.
+    let mut p: *mut c_void = std::ptr::null_mut();
+    let wrong = GUID::from_u128(0x1234);
+    let hr = unsafe { get(&wrong, &IClassFactory::IID, &mut p) };
+    r.check(hr == CLASS_E_CLASSNOTAVAILABLE && p.is_null(), "refuses an unknown class ID");
+
+    let hr = unsafe { get(&CLSID, &IClassFactory::IID, &mut p) };
+    r.check(hr.is_ok() && !p.is_null(), "hands out its class factory");
+    hr.ok().map_err(|e| e.to_string())?;
+    let factory = unsafe { IClassFactory::from_raw(p) };
+
+    let apo: IAudioProcessingObject = unsafe { factory.CreateInstance(None) }.map_err(|e| format!("CreateInstance: {e}"))?;
+    r.check(true, "creates an APO instance");
+    let rt: IAudioProcessingObjectRT = apo.cast().map_err(|e| e.to_string())?;
+    let config: IAudioProcessingObjectConfiguration = apo.cast().map_err(|e| e.to_string())?;
+    r.check(apo.cast::<IAudioSystemEffects>().is_ok(), "is a system-effects APO (IAudioSystemEffects)");
+    r.check(apo.cast::<IAudioProcessingObjectVBR>().is_err(), "does not expose IAudioProcessingObjectVBR");
+
+    unsafe {
+        let props = apo.GetRegistrationProperties().map_err(|e| e.to_string())?;
+        let name = String::from_utf16_lossy(&(*props).szFriendlyName);
+        r.check(
+            (*props).clsid == CLSID && name.trim_end_matches('\0') == motioneq_ipc::APO_FRIENDLY_NAME,
+            "reports its registration properties",
+        );
+        CoTaskMemFree(Some(props as *const _));
+
+        let latency = apo.GetLatency().map_err(|e| e.to_string())?;
+        r.check(latency == 0, "adds no latency");
+
+        // Initialize as the audio engine does (Windows 10+ structure).
+        let mut init = APOInitSystemEffects2::default();
+        init.APOInit.cbSize = std::mem::size_of::<APOInitSystemEffects2>() as u32;
+        init.APOInit.clsid = CLSID;
+        let res = apo.Initialize(as_bytes(&init));
+        r.check(res.is_ok(), "accepts Initialize");
+        let again = apo.Initialize(as_bytes(&init));
+        r.check(again.err().map(|e| e.code()) == Some(APOERR_ALREADY_INITIALIZED), "refuses a second Initialize");
+
+        // Formats.
+        let stereo = TestFormat::new(2, 48000.0);
+        let mono = TestFormat::new(1, 48000.0);
+        let same = apo.IsInputFormatSupported(&stereo, &stereo);
+        r.check(same.is_ok(), "accepts float stereo 48 kHz");
+        r.check(apo.IsOutputFormatSupported(&mono, &stereo).is_err(), "refuses mismatched input/output formats");
+        r.check(apo.IsInputFormatSupported(None, &TestFormat::new(8, 192000.0)).is_ok(), "accepts 7.1 at 192 kHz");
+
+        // Lock with separate input and output buffers.
+        const FRAMES: usize = 480;
+        let mut input: Vec<f32> = (0..FRAMES * 2).map(|i| ((i as f32) * 0.37).sin() * 0.5).collect();
+        let mut output = vec![0f32; FRAMES * 2];
+        let desc = |buf: *mut f32, fmt: &IAudioMediaType| APO_CONNECTION_DESCRIPTOR {
+            Type: APO_CONNECTION_BUFFER_TYPE_EXTERNAL,
+            pBuffer: buf as usize,
+            u32MaxFrameCount: FRAMES as u32,
+            pFormat: ManuallyDrop::new(Some(fmt.clone())),
+            u32Signature: 0,
+        };
+        let mut din = desc(input.as_mut_ptr(), &stereo);
+        let mut dout = desc(output.as_mut_ptr(), &stereo);
+        let pin: *const APO_CONNECTION_DESCRIPTOR = &din;
+        let pout: *const APO_CONNECTION_DESCRIPTOR = &dout;
+        let locked = config.LockForProcess(&[pin], &[pout]);
+        r.check(locked.is_ok(), "accepts LockForProcess");
+        locked.map_err(|e| format!("LockForProcess: {e}"))?;
+        r.check(config.LockForProcess(&[pin], &[pout]).is_err(), "refuses a second LockForProcess");
+        r.check(
+            crate::system::engine_active("unknown"),
+            "raises the 'engine running' marker while locked",
+        );
+        r.check(apo.GetInputChannelCount().map(|c| c == 2).unwrap_or(false), "reports 2 input channels");
+
+        // Process: output must equal input bit for bit.
+        let cin = APO_CONNECTION_PROPERTY {
+            pBuffer: input.as_ptr() as usize,
+            u32ValidFrameCount: FRAMES as u32,
+            u32BufferFlags: BUFFER_VALID,
+            u32Signature: 0,
+        };
+        let mut cout = APO_CONNECTION_PROPERTY {
+            pBuffer: output.as_mut_ptr() as usize,
+            u32ValidFrameCount: 0,
+            u32BufferFlags: BUFFER_INVALID,
+            u32Signature: 0,
+        };
+        let pcin: *const APO_CONNECTION_PROPERTY = &cin;
+        let mut pcout: *mut APO_CONNECTION_PROPERTY = &mut cout;
+        rt.APOProcess(1, &pcin, 1, &mut pcout);
+        r.check(
+            output == input && cout.u32ValidFrameCount == FRAMES as u32 && cout.u32BufferFlags == BUFFER_VALID,
+            "passes audio through untouched (bit-exact)",
+        );
+
+        // Silence flag.
+        let silent_in = APO_CONNECTION_PROPERTY { u32BufferFlags: BUFFER_SILENT, ..cin };
+        let psilent: *const APO_CONNECTION_PROPERTY = &silent_in;
+        rt.APOProcess(1, &psilent, 1, &mut pcout);
+        r.check(
+            output.iter().all(|v| *v == 0.0) && cout.u32BufferFlags == BUFFER_SILENT,
+            "passes silence on as silence",
+        );
+
+        // In place (same buffer for input and output).
+        let before = input.clone();
+        let mut inplace = APO_CONNECTION_PROPERTY { ..cin };
+        let pin_place: *const APO_CONNECTION_PROPERTY = &inplace;
+        let mut pout_place: *mut APO_CONNECTION_PROPERTY = &mut inplace;
+        rt.APOProcess(1, &pin_place, 1, &mut pout_place);
+        r.check(input == before, "works in place");
+
+        // Oversized frame count is clamped to the locked maximum.
+        let big = APO_CONNECTION_PROPERTY { u32ValidFrameCount: 1_000_000, ..cin };
+        let pbig: *const APO_CONNECTION_PROPERTY = &big;
+        rt.APOProcess(1, &pbig, 1, &mut pcout);
+        r.check(cout.u32ValidFrameCount == FRAMES as u32, "never runs past its buffers");
+
+        // Garbage calls must not crash.
+        rt.APOProcess(0, std::ptr::null(), 0, std::ptr::null_mut());
+        let null_in: *const APO_CONNECTION_PROPERTY = std::ptr::null();
+        rt.APOProcess(1, &null_in, 1, &mut pcout);
+        r.check(true, "survives null and empty calls");
+        r.check(rt.CalcInputFrames(480) == 480 && rt.CalcOutputFrames(441) == 441, "frame counts are 1:1");
+
+        // Speed.
+        let runs = 20_000;
+        let started = Instant::now();
+        for _ in 0..runs {
+            rt.APOProcess(1, &pcin, 1, &mut pcout);
+        }
+        let per_call = started.elapsed().as_secs_f64() / runs as f64;
+        println!(
+            "  [..] {:.2} µs per 10 ms block ({:.3}% of one core)",
+            per_call * 1e6,
+            per_call / 0.010 * 100.0
+        );
+
+        let unlocked = config.UnlockForProcess();
+        r.check(unlocked.is_ok(), "accepts UnlockForProcess");
+        r.check(!crate::system::engine_active("unknown"), "drops the marker when unlocked");
+        r.check(config.UnlockForProcess().is_err(), "refuses a second UnlockForProcess");
+        // After unlock, processing is a no-op rather than a crash.
+        rt.APOProcess(1, &pcin, 1, &mut pcout);
+        r.check(true, "ignores processing calls while unlocked");
+
+        ManuallyDrop::drop(&mut din.pFormat);
+        ManuallyDrop::drop(&mut dout.pFormat);
+
+        // A second instance refuses a wrong class ID in Initialize.
+        let other: IAudioProcessingObject = factory.CreateInstance(None).map_err(|e| e.to_string())?;
+        let mut bad = init.clone();
+        bad.APOInit.clsid = GUID::from_u128(0x5678);
+        let res = other.Initialize(as_bytes(&bad));
+        r.check(res.err().map(|e| e.code()) == Some(APOERR_INVALID_APO_CLSID), "refuses Initialize for another class ID");
+        r.check(other.Initialize(&[]).is_err(), "refuses an empty Initialize");
+        std::mem::forget(init); // holds no references; avoid running drop glue on borrowed fields
+        std::mem::forget(bad);
+    }
+    Ok(())
+}

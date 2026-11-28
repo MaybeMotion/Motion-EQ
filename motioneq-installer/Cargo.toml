@@ -1,0 +1,40 @@
+[package]
+name = "motioneq-installer"
+description = "Installs the MotionEQ APO on chosen playback devices, backs up and restores their settings, and checks the engine's status."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "motioneq-installer"
+path = "src/main.rs"
+
+[dependencies]
+motioneq-ipc = { path = "../motioneq-ipc" }
+# winreg: small, widely used safe wrapper over the Windows registry API.
+winreg = "0.55"
+# serde / serde_json: the standard way to read and write the JSON backup and
+# install-state files.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-core = "0.62"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Apo",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+]

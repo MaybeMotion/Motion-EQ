@@ -8,10 +8,24 @@ own audio engine written in Rust: no Equalizer APO, Peace or virtual cables.
 | Crate | What it is | Stage |
 |---|---|---|
 | `motioneq-dsp` | Pure Rust DSP: filters, smooth ramps, limiter, frequency response, `motioneq-wav` test tool | 1 ✅ |
-| `motioneq-apo` | COM DLL that runs the DSP inside the Windows audio engine | 2–3 |
-| `motioneq-ipc` | Shared memory between the app and the APO | 4 |
+| `motioneq-apo` | COM DLL that runs inside the Windows audio engine (Stage 2: pass-through) | 2 ✅ / 3 |
+| `motioneq-ipc` | Shared IDs and paths (Stage 2); shared memory between the app and the APO (Stage 4) | 2 ✅ / 4 |
 | `motioneq` | The desktop app (uses `..\MotionShared` for the suite look) | 4–6 |
-| `motioneq-installer` | Registers the APO on chosen devices, backs up and restores their settings | 2 |
+| `motioneq-installer` | Self-test, install/uninstall/repair per device with exact backup and restore | 2 ✅ |
+
+Safety and recovery: [docs/RECOVERY.md](docs/RECOVERY.md).
+
+## Engine install (Stage 2)
+
+```powershell
+cargo build --release
+.\target\release\motioneq-installer.exe selftest
+.\target\release\motioneq-installer.exe list
+.\target\release\motioneq-installer.exe install 4 --dry-run
+# administrator PowerShell:
+.\target\release\motioneq-installer.exe install 4
+.\target\release\motioneq-installer.exe uninstall --all
+```
 
 ## Build and test
 

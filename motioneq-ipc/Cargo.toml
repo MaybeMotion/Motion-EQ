@@ -1,0 +1,9 @@
+[package]
+name = "motioneq-ipc"
+description = "What the MotionEQ app, APO and installer share: IDs, names and paths (Stage 2); shared-memory parameter exchange (Stage 4)."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
