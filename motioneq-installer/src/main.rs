@@ -503,6 +503,9 @@ fn preset(choice: Option<&str>) -> Result<(), String> {
     }
     std::fs::write(motioneq_ipc::PRESET_FILE, &name).map_err(|e| format!("can't save the preset: {e}"))?;
     println!("Engine preset set to: {name}");
+    if std::path::Path::new(motioneq_ipc::LIVE_FILE).exists() {
+        println!("Note: the MotionEQ app's live settings take priority over this preset file.");
+    }
     println!("It applies the next time audio starts on the device: stop playback for a few seconds and");
     println!("play again, or run `restart-audio` (admin) to apply it right away.");
     Ok(())

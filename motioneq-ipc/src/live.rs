@@ -22,7 +22,7 @@ use std::cell::UnsafeCell;
 use std::sync::atomic::{fence, AtomicU32, Ordering};
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, SetEndOfFile, SetFilePointerEx, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    CreateFileW, GetFileSizeEx, SetEndOfFile, SetFilePointerEx, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_ALWAYS, OPEN_EXISTING,
 };
 use windows::Win32::System::Memory::{
@@ -197,11 +197,17 @@ impl LiveFile {
             };
 
             if writable && create {
-                // Make sure it's full size (new files start empty).
-                let ok = SetFilePointerEx(file, FILE_SIZE as i64, None, FILE_BEGIN).is_ok() && SetEndOfFile(file).is_ok();
-                if !ok {
-                    let _ = CloseHandle(file);
-                    return Err(format!("can't size {}", path.display()));
+                // New files start empty: grow to full size. Never resize an
+                // existing full-size file (the audio engine may have it
+                // mapped, and Windows refuses size changes on mapped files).
+                let mut size = 0i64;
+                let _ = GetFileSizeEx(file, &mut size);
+                if size < FILE_SIZE as i64 {
+                    let ok = SetFilePointerEx(file, FILE_SIZE as i64, None, FILE_BEGIN).is_ok() && SetEndOfFile(file).is_ok();
+                    if !ok {
+                        let _ = CloseHandle(file);
+                        return Err(format!("can't size {}", path.display()));
+                    }
                 }
             }
 
@@ -469,6 +475,11 @@ mod tests {
         assert_eq!(app.find_feedback("{abc}"), Some(i));
         engine.feedback(i).unwrap().peak_milli.fetch_max(750, Ordering::Relaxed);
         assert_eq!(app.feedback(i).unwrap().peak_milli.swap(0, Ordering::Relaxed), 750);
+
+        // Reopening as the app while the engine has it mapped works (no resize).
+        let app2 = LiveFile::open(true).unwrap();
+        assert!(app2.is_valid());
+        drop(app2);
 
         // Settings survive closing everything: they're in the file.
         app.publish(0, &bass);

@@ -9,8 +9,8 @@ own audio engine written in Rust: no Equalizer APO, Peace or virtual cables.
 |---|---|---|
 | `motioneq-dsp` | Pure Rust DSP: filters, smooth ramps, limiter, frequency response, `motioneq-wav` test tool | 1 ✅ |
 | `motioneq-apo` | COM DLL that runs the EQ inside the Windows audio engine (aggregatable COM object) | 2 ✅ / 3 ✅ |
-| `motioneq-ipc` | Shared IDs and paths (Stage 2); shared memory between the app and the APO (Stage 4) | 2 ✅ / 4 |
-| `motioneq` | The desktop app (uses `..\MotionShared` for the suite look) | 4–6 |
+| `motioneq-ipc` | Shared IDs and paths; the live settings file (memory-mapped, lock-free seqlock, engine feedback); device/engine status | 2 ✅ / 4 ✅ |
+| `motioneq` | The desktop app, `MotionEQ.exe` (uses `..\MotionShared` for the suite look) | 4 ✅ / 5–6 |
 | `motioneq-installer` | Self-test, install/uninstall/repair per device with exact backup and restore | 2 ✅ |
 
 Safety and recovery: [docs/RECOVERY.md](docs/RECOVERY.md).
@@ -27,7 +27,21 @@ cargo build --release
 .\target\release\motioneq-installer.exe uninstall --all
 ```
 
-## Engine preset (Stage 3)
+## The app (Stage 4)
+
+`target\release\MotionEQ.exe` (no admin needed). Graphic EQ (10 or 31 bands)
+over the live response curve, preamp with Auto and clipping protection, EQ
+on/off, live status and output meter, themes shared with the Motion suite.
+Changes reach the engine within one audio block through
+`C:\ProgramData\MotionEQ\engine\live.bin`, which also keeps them when the
+app is closed. Settings: `%APPDATA%\Motion\MotionEQ\settings.toml`.
+`MotionEQ.exe --settings` opens the Settings page.
+
+Graphic EQ accuracy: the filters' gains are solved so the combined curve
+passes through the sliders (regularised least squares, see
+`motioneq-dsp/src/graphic.rs`).
+
+## Engine preset file (Stage 3, now a fallback)
 
 The engine reads `C:\ProgramData\MotionEQ\engine\preset.txt` each time audio
 starts on the device (default: Bass Boost). No admin needed:

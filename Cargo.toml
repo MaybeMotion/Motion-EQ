@@ -3,7 +3,7 @@ resolver = "2"
 # Stage 1: the DSP library only. Later stages add motioneq-apo, motioneq-ipc,
 # motioneq (the app) and motioneq-installer. The shared look (motion-theme,
 # motion-ui) lives next to this repo in Desktop\MotionShared.
-members = ["motioneq-dsp", "motioneq-ipc", "motioneq-apo", "motioneq-installer"]
+members = ["motioneq-dsp", "motioneq-ipc", "motioneq-apo", "motioneq-installer", "motioneq"]
 
 [workspace.package]
 version = "0.1.0"
