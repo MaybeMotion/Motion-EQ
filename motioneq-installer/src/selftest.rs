@@ -7,7 +7,9 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::time::Instant;
-use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, FreeLibrary};
+use std::sync::atomic::{AtomicU32, Ordering};
+use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_NOINTERFACE, FreeLibrary, S_OK};
+use windows_core::{IUnknown, IUnknown_Vtbl};
 use windows::Win32::Media::Audio::Apo::*;
 use windows::Win32::Media::Audio::WAVEFORMATEX;
 use windows::Win32::System::Com::{CoTaskMemFree, IClassFactory};
@@ -289,6 +291,98 @@ unsafe fn exercise_loaded(module: windows::Win32::Foundation::HMODULE, r: &mut R
         r.check(other.Initialize(&[]).is_err(), "refuses an empty Initialize");
         std::mem::forget(init); // holds no references; avoid running drop glue on borrowed fields
         std::mem::forget(bad);
+
+        aggregation(&factory, r)?;
+    }
+    Ok(())
+}
+
+/// A minimal "outer" object, standing in for the Windows audio engine, which
+/// creates every APO aggregated.
+#[repr(C)]
+struct Outer {
+    vtbl: &'static IUnknown_Vtbl,
+    refs: AtomicU32,
+    inner: *mut c_void,
+}
+
+static OUTER_VTBL: IUnknown_Vtbl =
+    IUnknown_Vtbl { QueryInterface: outer_query_interface, AddRef: outer_add_ref, Release: outer_release };
+
+unsafe extern "system" fn outer_query_interface(this: *mut c_void, iid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    unsafe {
+        let o = &*(this as *const Outer);
+        if *iid == IUnknown::IID {
+            *ppv = this;
+            outer_add_ref(this);
+            return S_OK;
+        }
+        if o.inner.is_null() {
+            *ppv = std::ptr::null_mut();
+            return E_NOINTERFACE;
+        }
+        let vt = &**(o.inner as *const *const IUnknown_Vtbl);
+        (vt.QueryInterface)(o.inner, iid, ppv)
+    }
+}
+
+unsafe extern "system" fn outer_add_ref(this: *mut c_void) -> u32 {
+    unsafe { (*(this as *const Outer)).refs.fetch_add(1, Ordering::SeqCst) + 1 }
+}
+
+unsafe extern "system" fn outer_release(this: *mut c_void) -> u32 {
+    unsafe {
+        let left = (*(this as *const Outer)).refs.fetch_sub(1, Ordering::SeqCst) - 1;
+        if left == 0 {
+            let o = Box::from_raw(this as *mut Outer);
+            if !o.inner.is_null() {
+                let vt = &**(o.inner as *const *const IUnknown_Vtbl);
+                (vt.Release)(o.inner);
+            }
+        }
+        left
+    }
+}
+
+unsafe fn aggregation(factory: &IClassFactory, r: &mut Report) -> std::result::Result<(), String> {
+    unsafe {
+        let outer = Box::into_raw(Box::new(Outer { vtbl: &OUTER_VTBL, refs: AtomicU32::new(1), inner: std::ptr::null_mut() }));
+        let outer_ptr = outer as *mut c_void;
+        let create = Interface::vtable(factory).CreateInstance;
+
+        let mut p: *mut c_void = std::ptr::null_mut();
+        let hr = create(factory.as_raw(), outer_ptr, &IAudioProcessingObject::IID, &mut p);
+        r.check(hr == CLASS_E_NOAGGREGATION && p.is_null(), "aggregated: refuses anything but IUnknown (COM rule)");
+
+        let hr = create(factory.as_raw(), outer_ptr, &IUnknown::IID, &mut p);
+        r.check(hr.is_ok() && !p.is_null(), "aggregated: creates the engine the way Windows does");
+        hr.ok().map_err(|e| format!("aggregated CreateInstance: {e}"))?;
+        (*outer).inner = p;
+
+        let outer_unknown = IUnknown::from_raw_borrowed(&outer_ptr).ok_or("no outer")?;
+        let apo: IAudioProcessingObject = outer_unknown.cast().map_err(|e| e.to_string())?;
+        r.check((*outer).refs.load(Ordering::SeqCst) == 2, "aggregated: references go to the outer object");
+        let identity: IUnknown = apo.cast().map_err(|e| e.to_string())?;
+        r.check(identity.as_raw() == outer_ptr, "aggregated: IUnknown identity is the outer object");
+        drop(identity);
+
+        let mut init = APOInitSystemEffects2::default();
+        init.APOInit.cbSize = std::mem::size_of::<APOInitSystemEffects2>() as u32;
+        init.APOInit.clsid = CLSID;
+        r.check(apo.Initialize(as_bytes(&init)).is_ok(), "aggregated: accepts Initialize");
+        std::mem::forget(init);
+        let stereo = TestFormat::new(2, 48000.0);
+        r.check(apo.IsInputFormatSupported(None, &stereo).is_ok(), "aggregated: accepts the format");
+        let rt: IAudioProcessingObjectRT = apo.cast().map_err(|e| e.to_string())?;
+        let cfg: IAudioProcessingObjectConfiguration = rt.cast().map_err(|e| e.to_string())?;
+        r.check(cfg.cast::<IAudioSystemEffects>().is_ok(), "aggregated: every interface reachable from every other");
+        r.check(rt.CalcOutputFrames(480) == 480, "aggregated: real-time interface works");
+        drop(cfg);
+        drop(rt);
+        drop(apo);
+        r.check((*outer).refs.load(Ordering::SeqCst) == 1, "aggregated: references released back to the outer object");
+        outer_release(outer_ptr); // frees the outer, which releases our engine
+        r.check(true, "aggregated: torn down cleanly");
     }
     Ok(())
 }

@@ -17,7 +17,7 @@ pub const APO_COPYRIGHT: &str = "MotionEQ, part of the Motion suite";
 
 /// The APO's version as registered with the audio engine.
 pub const APO_MAJOR_VERSION: u32 = 0;
-pub const APO_MINOR_VERSION: u32 = 4;
+pub const APO_MINOR_VERSION: u32 = 5;
 
 /// Windows Event Log source the APO reports under (Application log).
 pub const EVENT_SOURCE: &str = "MotionEQ";

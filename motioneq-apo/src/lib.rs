@@ -18,6 +18,7 @@
 #![allow(linker_messages)]
 
 mod apo;
+mod com;
 mod factory;
 mod guard;
 mod log;
