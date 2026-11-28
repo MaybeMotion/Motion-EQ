@@ -30,6 +30,15 @@ const LEFT_GUTTER: f32 = 40.0;
 const BOTTOM_GUTTER: f32 = 24.0;
 const TOP_PAD: f32 = 14.0;
 const POP_SECS: f64 = 0.32;
+/// Slider view: room for the row labels (Freq, Gain, Q, Type) on the left.
+const S_LABELS: f32 = 48.0;
+/// Slider view: narrowest column (the row scrolls sideways beyond this).
+const MIN_COL_W: f32 = 82.0;
+/// Slider view: always at least this many columns, like Peace.
+const MIN_COLUMNS: usize = 10;
+/// Slider view: the boxes under each slider.
+const S_ROWS: f32 = 4.0;
+const S_ROW_H: f32 = 28.0;
 const RATE: f64 = response::GRAPH_SAMPLE_RATE;
 
 struct Point {
@@ -393,11 +402,13 @@ impl ParametricView {
         changed
     }
 
-    /// The same filters as vertical sliders (one per filter, ordered by
-    /// frequency): drag for gain, double-click resets to 0 dB, the wheel
-    /// nudges; click any column to edit its type, frequency and Q below.
-    /// Low/high pass and notch have no gain, so their column has no knob.
-    /// Returns true when a filter changed.
+    /// Peace-style slider columns: one column per filter in filter order,
+    /// each with its slider (drag for gain, double-click resets to 0 dB, the
+    /// wheel nudges) and its own Freq / Gain / Q / Type boxes underneath.
+    /// There are always at least 10 columns: empty ones show a "+" that adds
+    /// a filter. Right-click a column to turn it off or delete it. Scrolls
+    /// sideways when there are more columns than fit. Returns true when a
+    /// filter changed.
     #[allow(clippy::too_many_arguments)]
     pub fn sliders(
         &mut self,
@@ -410,56 +421,90 @@ impl ParametricView {
         dt: f32,
     ) -> bool {
         let _ = now;
-        let rect = ui.available_rect_before_wrap();
-        let bg = ui.allocate_rect(rect, Sense::click());
+        let outer = ui.available_rect_before_wrap();
+        let columns = (filters.len() + usize::from(filters.len() < MAX_FILTERS)).max(MIN_COLUMNS);
+        let content_w = (S_LABELS + columns as f32 * MIN_COL_W).max(outer.width());
+        let scrolls = content_w > outer.width() + 1.0;
+        let height = outer.height() - if scrolls { 12.0 } else { 0.0 };
+        let mut changed = false;
+        egui::ScrollArea::horizontal().id_salt("pslider-scroll").auto_shrink([false, false]).show(ui, |ui| {
+            let (rect, bg) = ui.allocate_exact_size(vec2(content_w, height), Sense::click());
+            changed = self.slider_columns(ui, rect, bg, pal, reduced, filters, bypass_t, dt, columns);
+        });
+        changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn slider_columns(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        bg: egui::Response,
+        pal: &Palette,
+        reduced: bool,
+        filters: &mut Vec<ParamFilter>,
+        bypass_t: f32,
+        dt: f32,
+        columns: usize,
+    ) -> bool {
         let painter = ui.painter_at(rect);
         let dim = 1.0 - 0.55 * bypass_t;
         let mut changed = false;
 
-        const S_LEFT: f32 = 42.0;
-        const S_BOTTOM: f32 = 44.0;
-        const S_TOP: f32 = 22.0;
-        let plot = Rect::from_min_max(pos2(rect.left() + S_LEFT, rect.top() + S_TOP), pos2(rect.right() - 6.0, rect.bottom() - S_BOTTOM));
+        // Layout: slider area on top, a number row, then four rows of boxes.
+        let rows_top = rect.bottom() - S_ROWS * S_ROW_H;
+        let plot = Rect::from_min_max(pos2(rect.left() + S_LABELS, rect.top() + 18.0), pos2(rect.right() - 4.0, rows_top - 34.0));
         let half = plot.height() / 2.0;
         let zero_y = plot.center().y;
         let y_of = |db: f32| zero_y - db.clamp(-VIEW_DB, VIEW_DB) / VIEW_DB * half;
         let db_of = |y: f32| ((zero_y - y) / half * VIEW_DB).clamp(-VIEW_DB, VIEW_DB);
+        let col_w = plot.width() / columns as f32;
+        let col_x = |i: usize| plot.left() + (i as f32 + 0.5) * col_w;
+        let row_y = |r: usize| rows_top + (r as f32 + 0.5) * S_ROW_H;
 
+        // Grid and labels.
         for db in [18.0, 12.0, 6.0, 0.0, -6.0, -12.0, -18.0] {
             let y = y_of(db);
             let stroke = if db == 0.0 { Stroke::new(1.0, mix(pal.border, pal.text, 0.18)) } else { Stroke::new(1.0, pal.border) };
             painter.hline(plot.x_range(), y, stroke);
             let label = if db == 0.0 { "0".to_string() } else if db > 0.0 { format!("+{db:.0}") } else { format!("\u{2212}{:.0}", -db) };
-            caption(&painter, pal, pos2(rect.left() + S_LEFT - 12.0, y), Align2::RIGHT_CENTER, &label);
+            caption(&painter, pal, pos2(rect.left() + S_LABELS - 12.0, y), Align2::RIGHT_CENTER, &label);
         }
+        for (r, label) in ["Freq", "Gain", "Q", "Type"].iter().enumerate() {
+            painter.text(pos2(rect.left() + 4.0, row_y(r)), Align2::LEFT_CENTER, *label, semibold(11.5), pal.muted);
+        }
+        painter.hline(rect.left()..=rect.right(), rows_top - 4.0, Stroke::new(1.0, pal.border));
 
         self.knobs.retain(|id, _| filters.iter().any(|f| f.id == *id));
-        if filters.is_empty() {
-            painter.text(plot.center() - vec2(0.0, 14.0), Align2::CENTER_CENTER, "No filters yet", semibold(15.0), pal.muted);
-            painter.text(
-                plot.center() + vec2(0.0, 12.0),
-                Align2::CENTER_CENTER,
-                "Add one below, or import an AutoEQ / Equalizer APO file",
-                regular(12.5),
-                pal.faint,
-            );
-            return false;
-        }
-
-        // Columns ordered by frequency; at most ~110 points wide, centred.
-        let mut order: Vec<usize> = (0..filters.len()).collect();
-        order.sort_by(|a, b| filters[*a].freq.total_cmp(&filters[*b].freq));
-        let n = order.len();
-        let col_w = (plot.width() / n as f32).min(110.0);
-        let left = plot.center().x - col_w * n as f32 / 2.0;
-        let col_x = |i: usize| left + (i as f32 + 0.5) * col_w;
-
         let mut hovered: Option<u32> = None;
         let mut remove: Option<u32> = None;
-        for (col, &idx) in order.iter().enumerate() {
-            let id = filters[idx].id;
-            let x = col_x(col);
-            let area = Rect::from_x_y_ranges(x - col_w / 2.0..=x + col_w / 2.0, plot.top() - 10.0..=rect.bottom() - 4.0);
+        let mut add_at: Option<usize> = None;
+        let track_col = mix(pal.surface, pal.text, 0.10);
+        let mut moving = false;
+
+        for c in 0..columns {
+            let x = col_x(c);
+            let Some(f) = filters.get_mut(c) else {
+                // An empty slot: a faint track and a "+" that adds a filter.
+                let track = Rect::from_center_size(pos2(x, plot.center().y), vec2(4.0, plot.height()));
+                painter.rect_filled(track, CornerRadius::same(2), track_col.gamma_multiply(0.35));
+                if c == filters.len() && filters.len() < MAX_FILTERS || c > filters.len() {
+                    let b = Rect::from_center_size(pos2(x, zero_y), vec2(28.0, 28.0));
+                    let resp = ui.interact(b, egui::Id::unique(("pslot", c)), Sense::click());
+                    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+                    painter.circle_filled(b.center(), 13.0 + h, mix(widgets::card_fill(pal), pal.accent, 0.1 + 0.4 * h));
+                    painter.circle_stroke(b.center(), 13.0 + h, Stroke::new(1.5, pal.accent.gamma_multiply(0.5 + 0.5 * h)));
+                    painter.text(b.center(), Align2::CENTER_CENTER, "+", semibold(16.0), mix(pal.muted, pal.text, h));
+                    if resp.on_hover_text("Add a filter").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && filters.len() < MAX_FILTERS {
+                        add_at = Some(c);
+                    }
+                }
+                continue;
+            };
+            let id = f.id;
+
+            // ---- slider
+            let area = Rect::from_x_y_ranges(x - col_w / 2.0..=x + col_w / 2.0, plot.top() - 10.0..=plot.bottom() + 30.0);
             let resp = ui.interact(area, egui::Id::unique(("pslider", id)), Sense::click_and_drag());
             if resp.hovered() || resp.dragged() {
                 hovered = Some(id);
@@ -470,14 +515,13 @@ impl ParametricView {
             if resp.drag_started() {
                 self.slider_drag = Some(id);
             }
-            let f = &mut filters[idx];
             if f.kind.uses_gain() {
                 if resp.double_clicked() {
                     if f.gain != 0.0 {
                         f.gain = 0.0;
                         changed = true;
                     }
-                } else if resp.dragged() || (resp.clicked() && !resp.double_clicked()) {
+                } else if resp.dragged() || resp.clicked() {
                     if let Some(p) = resp.interact_pointer_pos() {
                         let g = snap_gain(db_of(p.y));
                         if f.gain != g {
@@ -501,15 +545,7 @@ impl ParametricView {
             let mut menu_changed = false;
             resp.context_menu(|ui| {
                 self.selected = Some(id);
-                ui.set_min_width(170.0);
-                for k in Kind::ALL {
-                    if ui.radio(f.kind == k, k.name()).clicked() && f.kind != k {
-                        f.kind = k;
-                        menu_changed = true;
-                        ui.close();
-                    }
-                }
-                ui.separator();
+                ui.set_min_width(150.0);
                 if ui.button(if f.enabled { "Turn off" } else { "Turn on" }).clicked() {
                     f.enabled = !f.enabled;
                     menu_changed = true;
@@ -521,50 +557,25 @@ impl ParametricView {
                 }
             });
             changed |= menu_changed;
-            let _ = resp.on_hover_cursor(if filters[idx].kind.uses_gain() { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::PointingHand });
-        }
-        if let Some(id) = remove {
-            filters.retain(|f| f.id != id);
-            changed = true;
-            self.selected = None;
-            return changed;
-        }
-        if bg.clicked() && hovered.is_none() {
-            self.selected = None;
-        }
-        if let Some(sel) = self.selected {
-            if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Delete)) {
-                filters.retain(|f| f.id != sel);
-                self.selected = None;
-                return true;
-            }
-        }
+            let _ = resp.on_hover_cursor(if f.kind.uses_gain() { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::PointingHand });
 
-        // Draw.
-        let track_col = mix(pal.surface, pal.text, 0.10);
-        let mut moving = false;
-        for (col, &idx) in order.iter().enumerate() {
-            let f = &filters[idx];
-            let x = col_x(col);
-            let sel = Some(f.id) == self.selected;
-            let hot = hovered == Some(f.id) || self.slider_drag == Some(f.id);
-            let h = ui.ctx().animate_bool_with_time(egui::Id::unique(("ps-hot", f.id)), hot, if reduced { 0.0 } else { 0.14 });
-            let s = ui.ctx().animate_bool_with_time(egui::Id::unique(("ps-sel", f.id)), sel, if reduced { 0.0 } else { 0.18 });
+            // ---- drawing
+            let sel = Some(id) == self.selected;
+            let hot = hovered == Some(id) || self.slider_drag == Some(id);
+            let h = ui.ctx().animate_bool_with_time(egui::Id::unique(("ps-hot", id)), hot, if reduced { 0.0 } else { 0.14 });
+            let s = ui.ctx().animate_bool_with_time(egui::Id::unique(("ps-sel", id)), sel, if reduced { 0.0 } else { 0.18 });
             let alpha = if f.enabled { dim } else { 0.45 * dim };
-
-            // Column highlight: hover, and a stronger accent tint when selected.
-            let hl = Rect::from_center_size(pos2(x, (plot.top() - 10.0 + rect.bottom() - 4.0) / 2.0), vec2((col_w - 8.0).clamp(14.0, 70.0), rect.bottom() - plot.top() + 6.0));
             if h > 0.01 || s > 0.01 {
-                let fill = mix(pal.selection.gamma_multiply(h), pal.accent.gamma_multiply(0.14), s);
-                painter.rect_filled(hl, CornerRadius::same(12), fill);
+                let hl = Rect::from_x_y_ranges(x - col_w / 2.0 + 3.0..=x + col_w / 2.0 - 3.0, plot.top() - 12.0..=rect.bottom() - 2.0);
+                let fill = mix(pal.selection.gamma_multiply(h), pal.accent.gamma_multiply(0.12), s);
+                painter.rect_filled(hl, CornerRadius::same(10), fill);
             }
-
             let track = Rect::from_center_size(pos2(x, plot.center().y), vec2(4.0, plot.height()));
             painter.rect_filled(track, CornerRadius::same(2), track_col.gamma_multiply(alpha));
             if f.kind.uses_gain() {
                 let target = y_of(f.gain);
-                let k = self.knobs.entry(f.id).or_default();
-                if self.slider_drag == Some(f.id) {
+                let k = self.knobs.entry(id).or_default();
+                if self.slider_drag == Some(id) {
                     k.snap(target);
                 } else {
                     moving |= k.update(target, dt, reduced);
@@ -578,44 +589,95 @@ impl ParametricView {
                 painter.circle_filled(knob, r, if sel { pal.accent.gamma_multiply(alpha) } else { mix(Color32::WHITE, pal.surface, 1.0 - dim).gamma_multiply(alpha.max(0.5)) });
                 painter.circle_stroke(knob, r, Stroke::new(2.0, pal.accent.gamma_multiply(alpha)));
             } else {
-                // No gain: a small tag in the middle instead of a knob.
-                let tag = Rect::from_center_size(pos2(x, zero_y), vec2((col_w - 14.0).clamp(26.0, 48.0), 20.0));
+                let tag = Rect::from_center_size(pos2(x, zero_y), vec2((col_w - 16.0).clamp(26.0, 50.0), 20.0));
                 painter.rect_filled(tag, CornerRadius::same(10), mix(widgets::card_fill(pal), pal.accent, 0.15 + 0.35 * s).gamma_multiply(alpha.max(0.5)));
                 painter.rect_stroke(tag, CornerRadius::same(10), Stroke::new(1.5, pal.accent.gamma_multiply(alpha)), egui::StrokeKind::Inside);
                 painter.text(tag.center(), Align2::CENTER_CENTER, short_kind(f.kind), semibold(10.5), pal.text.gamma_multiply(alpha.max(0.6)));
             }
+            painter.text(
+                pos2(x, plot.bottom() + 17.0),
+                Align2::CENTER_CENTER,
+                format!("{}", c + 1),
+                semibold(12.0),
+                (if sel || h > 0.5 { pal.text } else { pal.muted }).gamma_multiply(alpha.max(0.6)),
+            );
 
-            // Labels: number and type, then frequency.
-            let number = idx + 1;
-            let label_col = if sel || h > 0.5 { pal.text } else { pal.muted };
-            painter.text(
-                pos2(x, rect.bottom() - S_BOTTOM + 14.0),
-                Align2::CENTER_CENTER,
-                format!("{number} {}", short_kind(f.kind)),
-                semibold(if col_w < 40.0 { 10.0 } else { 11.5 }),
-                label_col.gamma_multiply(alpha.max(0.6)),
-            );
-            painter.text(
-                pos2(x, rect.bottom() - S_BOTTOM + 30.0),
-                Align2::CENTER_CENTER,
-                freq_short(f.freq),
-                regular(if col_w < 40.0 { 10.0 } else { 11.0 }),
-                pal.faint.gamma_multiply(alpha.max(0.6)),
-            );
+            // ---- the boxes under the slider (Peace's rows)
+            let cell = |r: usize| Rect::from_center_size(pos2(x, row_y(r)), vec2(col_w - 8.0, S_ROW_H - 6.0));
+            let field = |ui: &mut Ui, r: Rect, value: &mut f32, range: std::ops::RangeInclusive<f32>, speed: f64, decimals: usize, enabled: bool| -> egui::Response {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)), |ui| {
+                    ui.add_enabled(
+                        enabled,
+                        egui::DragValue::new(value).range(range).speed(speed).fixed_decimals(decimals).update_while_editing(false),
+                    )
+                })
+                .inner
+            };
+            let freq_dec = if f.freq < 1000.0 { 1 } else { 0 };
+            let freq_speed = (f.freq * 0.004).max(0.1) as f64;
+            let q_speed = (f.q * 0.01).max(0.005) as f64;
+            let uses_gain = f.kind.uses_gain();
+            let r1 = field(ui, cell(0), &mut f.freq, 20.0..=20000.0, freq_speed, freq_dec, true).on_hover_text("Frequency (Hz): drag sideways or click to type");
+            let r2 = field(ui, cell(1), &mut f.gain, -24.0..=24.0, 0.05, 1, uses_gain).on_hover_text("Gain (dB)");
+            let r3 = field(ui, cell(2), &mut f.q, 0.1..=30.0, q_speed, 2, true).on_hover_text("Q (width): higher is narrower");
+            for r in [&r1, &r2, &r3] {
+                if r.changed() {
+                    changed = true;
+                }
+                if r.gained_focus() || r.drag_started() || r.clicked() {
+                    self.selected = Some(id);
+                }
+            }
+            let kind_rect = cell(3);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(kind_rect), |ui| {
+                egui::ComboBox::from_id_salt(("pkind-col", id))
+                    .selected_text(RichText::new(short_kind(f.kind)).font(semibold(11.5)))
+                    .width(kind_rect.width())
+                    .show_ui(ui, |ui| {
+                        for k in Kind::ALL {
+                            if ui.selectable_label(f.kind == k, k.name()).clicked() && f.kind != k {
+                                f.kind = k;
+                                changed = true;
+                                self.selected = Some(id);
+                            }
+                        }
+                    });
+            });
         }
 
-        // Value pill for the hovered/dragged slider.
-        if let Some(id) = self.slider_drag.or(hovered) {
-            if let Some((col, &idx)) = order.iter().enumerate().find(|(_, i)| filters[**i].id == id) {
-                let f = &filters[idx];
+        if let Some(id) = remove {
+            filters.retain(|f| f.id != id);
+            self.selected = None;
+            changed = true;
+        }
+        if add_at.is_some() {
+            let f = ParamFilter { kind: Kind::Peak, freq: pick_free_freq(filters), gain: 0.0, q: 1.0, enabled: true, id: next_id() };
+            self.selected = Some(f.id);
+            filters.push(f);
+            changed = true;
+        }
+        if bg.clicked() && hovered.is_none() {
+            self.selected = None;
+        }
+        if let Some(sel) = self.selected {
+            if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Delete)) {
+                filters.retain(|f| f.id != sel);
+                self.selected = None;
+                changed = true;
+            }
+        }
+
+        // Value pill while dragging a slider.
+        if let Some(id) = self.slider_drag {
+            if let Some((c, f)) = filters.iter().enumerate().find(|(_, f)| f.id == id) {
                 let mut text = format!("{} · {}", f.kind.name(), freq_text(f.freq));
                 if f.kind.uses_gain() {
                     text.push_str(&format!(" · {}", db_text(f.gain)));
                 }
                 text.push_str(&format!(" · Q {:.2}", f.q));
-                let ky = if f.kind.uses_gain() { self.knobs.get(&id).map(|k| k.value).unwrap_or(zero_y) } else { zero_y };
+                let ky = self.knobs.get(&id).map(|k| k.value).unwrap_or(zero_y);
                 let above = ky - 30.0 > rect.top();
-                let at = pos2(col_x(col).clamp(plot.left() + 110.0, plot.right() - 110.0), if above { ky - 28.0 } else { ky + 28.0 });
+                let at = pos2(col_x(c).clamp(plot.left() + 110.0, plot.right() - 110.0), if above { ky - 28.0 } else { ky + 28.0 });
                 value_pill(&painter, pal, at, &text, 1.0);
             }
         }

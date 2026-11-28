@@ -571,7 +571,7 @@ impl EqApp {
         });
         ui.horizontal(|ui| {
             let hint = if parametric && self.settings.param_sliders {
-                "One slider per filter: drag for gain, click to edit type, frequency and Q below. Right-click for more."
+                "One slider per filter: drag for gain, or type frequency, gain and Q in its boxes. + adds a filter, right-click to turn off or delete."
             } else if parametric {
                 "Drag a point to move a filter, scroll over it to change its width, double-click to add, right-click for more."
             } else {
@@ -606,8 +606,10 @@ impl EqApp {
 
         let bypass_t = ui.ctx().animate_bool_with_time(egui::Id::unique("bypass-dim"), self.settings.eq.bypass, if self.reduced { 0.0 } else { 0.25 });
         let strip_h = 64.0;
-        let editor_h = if parametric { 104.0 } else { 0.0 };
-        let gaps = if parametric { 28.0 } else { 14.0 };
+        // In Sliders view every column has its own boxes, so no editor card.
+        let show_editor = parametric && !self.settings.param_sliders;
+        let editor_h = if show_editor { 104.0 } else { 0.0 };
+        let gaps = if show_editor { 28.0 } else { 14.0 };
         let graph_h = (ui.available_height() - strip_h - editor_h - gaps).max(200.0);
         let width = ui.available_width();
         ui.allocate_ui(vec2(width, graph_h), |ui| {
@@ -638,7 +640,7 @@ impl EqApp {
                     }
                 });
         });
-        if parametric {
+        if show_editor {
             ui.add_space(14.0);
             ui.allocate_ui(vec2(width, editor_h), |ui| {
                 egui::Frame::new()

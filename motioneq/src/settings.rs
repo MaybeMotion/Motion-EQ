@@ -380,7 +380,13 @@ impl EqConfig {
 }
 
 impl Settings {
+    /// `%APPDATA%\Motion\MotionEQ`. Automated checks point
+    /// `MOTIONEQ_SETTINGS_DIR` at a scratch folder so they never touch the
+    /// user's real settings or presets.
     pub fn dir() -> PathBuf {
+        if let Some(d) = std::env::var_os("MOTIONEQ_SETTINGS_DIR") {
+            return PathBuf::from(d);
+        }
         let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
         base.join("Motion").join("MotionEQ")
     }
