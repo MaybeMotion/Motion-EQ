@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 motioneq-ipc = { path = "../motioneq-ipc" }
+motioneq-dsp = { path = "../motioneq-dsp" }
 # windows / windows-core: Microsoft's official Rust bindings for the Win32 and
 # COM APIs (same 0.62 line as MotionShared). Used for the APO interfaces.
 windows-core = "0.62"

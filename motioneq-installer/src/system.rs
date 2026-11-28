@@ -204,6 +204,18 @@ pub fn prepare_data_dirs() -> Result<(), String> {
     if !out.status.success() {
         return Err(format!("couldn't let the audio engine write its log: {}", String::from_utf8_lossy(&out.stdout)));
     }
+
+    // Engine settings: the audio engine reads them, signed-in users (the
+    // MotionEQ app, without admin rights) write them.
+    std::fs::create_dir_all(motioneq_ipc::ENGINE_DIR).map_err(|e| format!("can't create {}: {e}", motioneq_ipc::ENGINE_DIR))?;
+    let out = std::process::Command::new("icacls")
+        .args([motioneq_ipc::ENGINE_DIR, "/grant", "*S-1-5-19:(OI)(CI)RX", "*S-1-5-32-545:(OI)(CI)M", "/Q"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("icacls: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("couldn't set up {}: {}", motioneq_ipc::ENGINE_DIR, String::from_utf8_lossy(&out.stdout)));
+    }
     Ok(())
 }
 

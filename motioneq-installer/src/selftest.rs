@@ -28,23 +28,36 @@ struct TestFormat {
     wave: WAVEFORMATEX,
 }
 
+/// KSDATAFORMAT_SUBTYPE_PCM.
+const PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+
 impl TestFormat {
+    /// 32-bit float, as the Windows audio engine normally uses.
     fn new(channels: u32, rate: f32) -> IAudioMediaType {
+        Self::with(IEEE_FLOAT, 4, 32, channels, rate)
+    }
+
+    /// 16-bit integer PCM (the EQ must pass this through untouched).
+    fn pcm16(channels: u32, rate: f32) -> IAudioMediaType {
+        Self::with(PCM, 2, 16, channels, rate)
+    }
+
+    fn with(kind: GUID, bytes: u32, bits: u32, channels: u32, rate: f32) -> IAudioMediaType {
         let wave = WAVEFORMATEX {
-            wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
+            wFormatTag: if kind == IEEE_FLOAT { 3 } else { 1 },
             nChannels: channels as u16,
             nSamplesPerSec: rate as u32,
-            nAvgBytesPerSec: rate as u32 * channels * 4,
-            nBlockAlign: (channels * 4) as u16,
-            wBitsPerSample: 32,
+            nAvgBytesPerSec: rate as u32 * channels * bytes,
+            nBlockAlign: (channels * bytes) as u16,
+            wBitsPerSample: bits as u16,
             cbSize: 0,
         };
         TestFormat {
             format: UNCOMPRESSEDAUDIOFORMAT {
-                guidFormatType: IEEE_FLOAT,
+                guidFormatType: kind,
                 dwSamplesPerFrame: channels,
-                dwBytesPerSampleContainer: 4,
-                dwValidBitsPerSample: 32,
+                dwBytesPerSampleContainer: bytes,
+                dwValidBitsPerSample: bits,
                 fFramesPerSecond: rate,
                 dwChannelMask: 3,
             },
@@ -96,6 +109,9 @@ pub fn run(dll: &Path) -> bool {
     let log = std::env::temp_dir().join("motioneq-selftest.log");
     let _ = std::fs::remove_file(&log);
     std::env::set_var("MOTIONEQ_APO_LOG", &log);
+    // The interface checks expect bit-exact output; the EQ checks pick their
+    // own presets.
+    std::env::set_var("MOTIONEQ_APO_PRESET", "Flat");
     match unsafe { exercise(dll, &mut r) } {
         Ok(()) => {
             let text = std::fs::read_to_string(&log).unwrap_or_default();
@@ -107,6 +123,7 @@ pub fn run(dll: &Path) -> bool {
         Err(e) => r.check(false, &format!("stopped early: {e}")),
     }
     std::env::remove_var("MOTIONEQ_APO_LOG");
+    std::env::remove_var("MOTIONEQ_APO_PRESET");
     if r.failures == 0 {
         println!("Self-test passed.");
     } else {
@@ -293,6 +310,164 @@ unsafe fn exercise_loaded(module: windows::Win32::Foundation::HMODULE, r: &mut R
         std::mem::forget(bad);
 
         aggregation(&factory, r)?;
+        equaliser(&factory, r)?;
+    }
+    Ok(())
+}
+
+/// An initialised, locked instance plus its interfaces.
+struct Stream {
+    apo: IAudioProcessingObject,
+    rt: IAudioProcessingObjectRT,
+    config: IAudioProcessingObjectConfiguration,
+}
+
+unsafe fn open_stream(
+    factory: &IClassFactory,
+    preset: &str,
+    format: &IAudioMediaType,
+    max_frames: u32,
+) -> std::result::Result<Stream, String> {
+    unsafe {
+        std::env::set_var("MOTIONEQ_APO_PRESET", preset);
+        let apo: IAudioProcessingObject = factory.CreateInstance(None).map_err(|e| e.to_string())?;
+        let mut init = APOInitSystemEffects2::default();
+        init.APOInit.cbSize = std::mem::size_of::<APOInitSystemEffects2>() as u32;
+        init.APOInit.clsid = CLSID;
+        apo.Initialize(as_bytes(&init)).map_err(|e| format!("Initialize: {e}"))?;
+        std::mem::forget(init);
+        let rt: IAudioProcessingObjectRT = apo.cast().map_err(|e| e.to_string())?;
+        let config: IAudioProcessingObjectConfiguration = apo.cast().map_err(|e| e.to_string())?;
+        lock(&config, format, max_frames)?;
+        Ok(Stream { apo, rt, config })
+    }
+}
+
+unsafe fn lock(config: &IAudioProcessingObjectConfiguration, format: &IAudioMediaType, max_frames: u32) -> std::result::Result<(), String> {
+    unsafe {
+        let desc = || APO_CONNECTION_DESCRIPTOR {
+            Type: APO_CONNECTION_BUFFER_TYPE_EXTERNAL,
+            pBuffer: 0,
+            u32MaxFrameCount: max_frames,
+            pFormat: ManuallyDrop::new(Some(format.clone())),
+            u32Signature: 0,
+        };
+        let mut din = desc();
+        let mut dout = desc();
+        let pin: *const APO_CONNECTION_DESCRIPTOR = &din;
+        let pout: *const APO_CONNECTION_DESCRIPTOR = &dout;
+        let res = config.LockForProcess(&[pin], &[pout]);
+        ManuallyDrop::drop(&mut din.pFormat);
+        ManuallyDrop::drop(&mut dout.pFormat);
+        res.map_err(|e| format!("LockForProcess: {e}"))
+    }
+}
+
+/// Runs one block through the engine (separate input and output buffers).
+unsafe fn run_block<T>(rt: &IAudioProcessingObjectRT, input: &[T], output: &mut [T], frames: u32) {
+    unsafe {
+        let cin = APO_CONNECTION_PROPERTY {
+            pBuffer: input.as_ptr() as usize,
+            u32ValidFrameCount: frames,
+            u32BufferFlags: BUFFER_VALID,
+            u32Signature: 0,
+        };
+        let mut cout = APO_CONNECTION_PROPERTY { pBuffer: output.as_mut_ptr() as usize, ..cin };
+        let pin: *const APO_CONNECTION_PROPERTY = &cin;
+        let mut pout: *mut APO_CONNECTION_PROPERTY = &mut cout;
+        rt.APOProcess(1, &pin, 1, &mut pout);
+    }
+}
+
+/// Plays a sine through a stream and returns its measured gain in dB.
+unsafe fn measure_gain(s: &Stream, freq: f64, rate: f64, channels: usize) -> f64 {
+    const FRAMES: usize = 480;
+    let (mut sum_in, mut sum_out) = (0f64, 0f64);
+    let mut input = vec![0f32; FRAMES * channels];
+    let mut output = vec![0f32; FRAMES * channels];
+    for block in 0..60 {
+        for i in 0..FRAMES {
+            let t = (block * FRAMES + i) as f64 / rate;
+            let v = (0.25 * (2.0 * std::f64::consts::PI * freq * t).sin()) as f32;
+            for c in 0..channels {
+                input[i * channels + c] = v;
+            }
+        }
+        unsafe { run_block(&s.rt, &input, &mut output, FRAMES as u32) };
+        if block >= 30 {
+            sum_in += input.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+            sum_out += output.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+        }
+    }
+    10.0 * (sum_out / sum_in.max(1e-30)).log10()
+}
+
+/// Stage 3: the EQ running inside the engine.
+unsafe fn equaliser(factory: &IClassFactory, r: &mut Report) -> std::result::Result<(), String> {
+    use motioneq_dsp::{presets, response};
+    unsafe {
+        let stereo = TestFormat::new(2, 48000.0);
+        let bass = presets::builtin("Bass Boost").ok_or("no Bass Boost preset")?;
+
+        // Gain at low and high frequencies matches the preset's curve.
+        let s = open_stream(factory, "Bass Boost", &stereo, 480)?;
+        for freq in [60.0, 5000.0] {
+            let measured = measure_gain(&s, freq, 48000.0, 2);
+            let expected = response::total_db(&bass, freq, 48000.0);
+            r.check(
+                (measured - expected).abs() < 0.1,
+                &format!("EQ: Bass Boost at {freq} Hz is {measured:+.2} dB (curve says {expected:+.2} dB)"),
+            );
+        }
+
+        // CPU cost of the EQ.
+        let input: Vec<f32> = (0..960).map(|i| ((i as f32) * 0.01).sin() * 0.2).collect();
+        let mut output = vec![0f32; 960];
+        let runs = 20_000;
+        let started = Instant::now();
+        for _ in 0..runs {
+            run_block(&s.rt, &input, &mut output, 480);
+        }
+        let per_block = started.elapsed().as_secs_f64() / runs as f64;
+        println!(
+            "  [..] EQ: {:.1} µs per 10 ms stereo block ({:.2}% of one core)",
+            per_block * 1e6,
+            per_block / 0.010 * 100.0
+        );
+        r.check(output.iter().all(|v| v.is_finite()), "EQ: output stays finite");
+
+        // Format change on the same instance: 44.1 kHz mono.
+        s.config.UnlockForProcess().map_err(|e| e.to_string())?;
+        lock(&s.config, &TestFormat::new(1, 44100.0), 480)?;
+        let measured = measure_gain(&s, 5000.0, 44100.0, 1);
+        let expected = response::total_db(&bass, 5000.0, 44100.0);
+        r.check(
+            (measured - expected).abs() < 0.1,
+            &format!("EQ: follows a format change to 44.1 kHz mono ({measured:+.2} dB)"),
+        );
+        s.config.UnlockForProcess().map_err(|e| e.to_string())?;
+        drop(s);
+
+        // 16-bit PCM can't be equalised: it must pass through untouched.
+        let s = open_stream(factory, "Bass Boost", &TestFormat::pcm16(2, 48000.0), 480)?;
+        let input: Vec<i16> = (0..960).map(|i| ((i * 37) % 2000) as i16 - 1000).collect();
+        let mut output = vec![0i16; 960];
+        run_block(&s.rt, &input, &mut output, 480);
+        r.check(output == input, "EQ: 16-bit PCM passes through untouched");
+        let _ = s.config.UnlockForProcess();
+        drop(s);
+
+        // "off" leaves float audio bit-exact.
+        let s = open_stream(factory, "off", &stereo, 480)?;
+        let input: Vec<f32> = (0..960).map(|i| ((i as f32) * 0.37).sin() * 0.5).collect();
+        let mut output = vec![0f32; 960];
+        run_block(&s.rt, &input, &mut output, 480);
+        r.check(output == input, "EQ: preset 'off' is bit-exact");
+        let _ = s.config.UnlockForProcess();
+        let _ = &s.apo;
+        drop(s);
+
+        std::env::set_var("MOTIONEQ_APO_PRESET", "Flat");
     }
     Ok(())
 }

@@ -17,7 +17,7 @@ pub const APO_COPYRIGHT: &str = "MotionEQ, part of the Motion suite";
 
 /// The APO's version as registered with the audio engine.
 pub const APO_MAJOR_VERSION: u32 = 0;
-pub const APO_MINOR_VERSION: u32 = 5;
+pub const APO_MINOR_VERSION: u32 = 6;
 
 /// Windows Event Log source the APO reports under (Application log).
 pub const EVENT_SOURCE: &str = "MotionEQ";
@@ -38,6 +38,16 @@ pub const DATA_DIR: &str = r"C:\ProgramData\MotionEQ";
 pub const BACKUP_DIR: &str = r"C:\ProgramData\MotionEQ\backup";
 pub const LOG_DIR: &str = r"C:\ProgramData\MotionEQ\logs";
 pub const STATE_FILE: &str = r"C:\ProgramData\MotionEQ\installed.json";
+/// Engine settings the audio engine reads when a stream starts. Readable by
+/// the audio engine (LOCAL SERVICE) and writable by signed-in users, so the
+/// app can change it without administrator rights.
+pub const ENGINE_DIR: &str = r"C:\ProgramData\MotionEQ\engine";
+/// Stage 3: the name of a built-in preset ("Bass Boost", "Flat", ...) or
+/// "off". Read at the start of every stream; missing = `DEFAULT_PRESET`.
+/// Stage 4 replaces this with live shared memory plus a saved snapshot.
+pub const PRESET_FILE: &str = r"C:\ProgramData\MotionEQ\engine\preset.txt";
+/// Stage 3's hard-coded preset: clearly audible, and can't clip.
+pub const DEFAULT_PRESET: &str = "Bass Boost";
 pub const APO_LOG_FILE: &str = r"C:\ProgramData\MotionEQ\logs\apo.log";
 /// Double-click in an emergency (works in Safe Mode) to take MotionEQ off
 /// every device and unregister it.

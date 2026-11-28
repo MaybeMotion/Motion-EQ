@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 motioneq-ipc = { path = "../motioneq-ipc" }
+motioneq-dsp = { path = "../motioneq-dsp" }
 # winreg: small, widely used safe wrapper over the Windows registry API.
 winreg = "0.55"
 # serde / serde_json: the standard way to read and write the JSON backup and

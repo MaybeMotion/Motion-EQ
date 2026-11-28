@@ -4,8 +4,19 @@
 //! thread and everything else on other threads. Configuration lives behind a
 //! `Mutex` that `process` never touches; the few values the real-time path
 //! needs are atomics written in `lock`.
+//!
+//! The DSP `Processor` (from motioneq-dsp) is created in `lock`, outside the
+//! real-time thread, and kept until the object is destroyed, so the audio
+//! thread never allocates or frees. The audio engine never calls `lock` or
+//! `unlock` while `process` runs, and `process` does nothing while unlocked,
+//! so the two never touch the processor at the same time.
+//!
+//! Stage 3: float streams run the EQ from the preset file (see
+//! `motioneq_ipc::PRESET_FILE`); other formats pass through untouched.
 
 use crate::log;
+use motioneq_dsp::{presets, EqSettings, Processor};
+use std::cell::UnsafeCell;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -42,6 +53,11 @@ pub struct Engine {
     bytes_per_frame: AtomicU32,
     max_frames: AtomicU32,
     channels: AtomicU32,
+    /// True when the locked format is 32-bit float, so the EQ can run.
+    float32: AtomicBool,
+    /// Written only in `lock` (not locked yet), read only in `process`
+    /// (locked). See the module notes.
+    processor: UnsafeCell<Option<Box<Processor>>>,
 }
 
 impl Engine {
@@ -65,6 +81,8 @@ impl Engine {
             bytes_per_frame: AtomicU32::new(0),
             max_frames: AtomicU32::new(0),
             channels: AtomicU32::new(0),
+            float32: AtomicBool::new(false),
+            processor: UnsafeCell::new(None),
         }
     }
 
@@ -174,6 +192,28 @@ impl Engine {
             .store(fin.dwSamplesPerFrame * fin.dwBytesPerSampleContainer, Ordering::Relaxed);
         self.max_frames
             .store(input.u32MaxFrameCount.min(output.u32MaxFrameCount), Ordering::Relaxed);
+
+        // Set up the EQ (allocation is fine here: this isn't the audio thread).
+        let float = fin.guidFormatType == IEEE_FLOAT && fin.dwBytesPerSampleContainer == 4 && fin.dwValidBitsPerSample == 32;
+        let (settings, preset) = load_preset();
+        let mode = if float {
+            let rate = fin.fFramesPerSecond as f64;
+            let channels = fin.dwSamplesPerFrame as usize;
+            // SAFETY: not locked, so `process` isn't using the processor.
+            let slot = unsafe { &mut *self.processor.get() };
+            match slot {
+                Some(p) => {
+                    p.set_format(rate, channels);
+                    p.reset();
+                    p.apply_now(&settings);
+                }
+                None => *slot = Some(Box::new(Processor::new(rate, channels, &settings))),
+            }
+            format!("EQ on: {preset}")
+        } else {
+            "pass-through (EQ needs 32-bit float)".to_string()
+        };
+        self.float32.store(float, Ordering::Relaxed);
         let mut marker_note = String::new();
         if cfg.marker == 0 {
             let (handle, note) = open_marker(&cfg.endpoint);
@@ -186,7 +226,7 @@ impl Engine {
         self.locked.store(true, Ordering::Release);
 
         log::event(&format!(
-            "LockForProcess: {} Hz, {} ch, {}-bit {}, up to {} frames, buffers {}; marker: {marker_note}",
+            "LockForProcess: {} Hz, {} ch, {}-bit {}, up to {} frames, buffers {}; {mode}; marker: {marker_note}",
             fin.fFramesPerSecond,
             fin.dwSamplesPerFrame,
             fin.dwValidBitsPerSample,
@@ -207,7 +247,8 @@ impl Engine {
         Ok(())
     }
 
-    /// The real-time copy. No allocation, locks, I/O or logging.
+    /// The real-time path: copy input to output, then run the EQ on the
+    /// output in place. No allocation, locks, I/O or logging.
     ///
     /// # Safety
     /// Pointers come from the audio engine; each one is null-checked.
@@ -233,8 +274,9 @@ impl Engine {
         if src.is_null() || dst.is_null() {
             return;
         }
+        let silent = input.u32BufferFlags == BUFFER_SILENT;
         unsafe {
-            if input.u32BufferFlags == BUFFER_SILENT {
+            if silent {
                 ptr::write_bytes(dst, 0, bytes);
             } else if src != dst as *const u8 {
                 ptr::copy(src, dst, bytes);
@@ -242,6 +284,21 @@ impl Engine {
         }
         output.u32ValidFrameCount = frames;
         output.u32BufferFlags = input.u32BufferFlags;
+
+        if self.float32.load(Ordering::Relaxed) {
+            // SAFETY: locked, so `lock` isn't touching the processor.
+            if let Some(p) = unsafe { (*self.processor.get()).as_mut() } {
+                let samples = frames as usize * self.channels.load(Ordering::Relaxed) as usize;
+                let buf = unsafe { std::slice::from_raw_parts_mut(dst as *mut f32, samples) };
+                // Silence still runs through the EQ so filter tails and
+                // fades finish smoothly instead of being cut off.
+                p.process_interleaved(buf);
+                // Still silent unless a tail is ringing out.
+                if silent && buf.iter().any(|v| *v != 0.0) {
+                    output.u32BufferFlags = BUFFER_VALID;
+                }
+            }
+        }
     }
 }
 
@@ -249,6 +306,29 @@ impl Drop for Engine {
     fn drop(&mut self) {
         let cfg = self.config.get_mut().unwrap_or_else(|e| e.into_inner());
         close_marker(&mut cfg.marker);
+    }
+}
+
+/// The preset for the next stream: `MOTIONEQ_APO_PRESET` (self-test), else
+/// the preset file, else the Stage 3 default. "off" bypasses the EQ.
+fn load_preset() -> (EqSettings, String) {
+    let text = std::env::var("MOTIONEQ_APO_PRESET")
+        .ok()
+        .or_else(|| std::fs::read_to_string(motioneq_ipc::PRESET_FILE).ok());
+    let name = text
+        .as_deref()
+        .map(|t| t.trim_start_matches('\u{feff}').trim())
+        .filter(|t| !t.is_empty())
+        .unwrap_or(motioneq_ipc::DEFAULT_PRESET)
+        .to_string();
+    if name.eq_ignore_ascii_case("off") {
+        let mut s = EqSettings::FLAT;
+        s.bypass = true;
+        return (s, "off (bypassed)".into());
+    }
+    match presets::builtin(&name) {
+        Some(s) => (s, name),
+        None => (EqSettings::FLAT, format!("unknown preset '{name}', using Flat")),
     }
 }
 

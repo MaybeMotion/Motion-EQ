@@ -30,6 +30,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 name = "motioneq-apo"
 version = "0.1.0"
 dependencies = [
+ "motioneq-dsp",
  "motioneq-ipc",
  "windows",
  "windows-core",
@@ -46,6 +47,7 @@ dependencies = [
 name = "motioneq-installer"
 version = "0.1.0"
 dependencies = [
+ "motioneq-dsp",
  "motioneq-ipc",
  "serde",
  "serde_json",

@@ -31,6 +31,9 @@ USAGE
   motioneq-installer uninstall <device>        take MotionEQ off a device       (admin)
   motioneq-installer uninstall --all           remove MotionEQ completely       (admin)
   motioneq-installer repair                    re-apply MotionEQ where Windows removed it (admin)
+  motioneq-installer preset                    show the engine's preset and the choices
+  motioneq-installer preset <name|off>         choose the engine's preset (Stage 3: built-ins only);
+                                               applies the next time audio starts on the device
   motioneq-installer restart-audio             restart Windows Audio            (admin)
   motioneq-installer watch [--seconds N] [--show-all]
                                                restart Windows Audio and show the engine's
@@ -116,6 +119,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "install" => install(o.positional.first().ok_or("which device? (run `list` for the numbers)")?, &o),
         "uninstall" => uninstall(&o),
         "repair" => repair(&o),
+        "preset" => preset(o.positional.first().map(|s| s.as_str())),
         "restart-audio" => {
             require_admin()?;
             restart(true)
@@ -463,6 +467,45 @@ fn repair(o: &Opts) -> Result<(), String> {
     state::save_state(&st)?;
     state::write_emergency_file(&st)?;
     restart(o.restart)
+}
+
+fn preset(choice: Option<&str>) -> Result<(), String> {
+    let current = std::fs::read_to_string(motioneq_ipc::PRESET_FILE)
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let Some(choice) = choice else {
+        match &current {
+            Some(name) => println!("Engine preset: {name}"),
+            None => println!("Engine preset: {} (the Stage 3 default; no preset chosen)", motioneq_ipc::DEFAULT_PRESET),
+        }
+        println!("Choices: {}, off", motioneq_dsp::presets::BUILTIN_NAMES.join(", "));
+        return Ok(());
+    };
+    let name = if choice.eq_ignore_ascii_case("off") {
+        "off".to_string()
+    } else {
+        // Case, spaces and dashes don't matter: "bass-boost" = "Bass Boost".
+        let squash = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+        let found = motioneq_dsp::presets::BUILTIN_NAMES.iter().find(|n| squash(n) == squash(choice));
+        match found {
+            Some(n) => n.to_string(),
+            None => {
+                return Err(format!(
+                    "unknown preset '{choice}' (choices: {}, off)",
+                    motioneq_dsp::presets::BUILTIN_NAMES.join(", ")
+                ))
+            }
+        }
+    };
+    if !std::path::Path::new(motioneq_ipc::ENGINE_DIR).is_dir() {
+        return Err("the engine folder doesn't exist yet; run `repair` (admin) first".into());
+    }
+    std::fs::write(motioneq_ipc::PRESET_FILE, &name).map_err(|e| format!("can't save the preset: {e}"))?;
+    println!("Engine preset set to: {name}");
+    println!("It applies the next time audio starts on the device: stop playback for a few seconds and");
+    println!("play again, or run `restart-audio` (admin) to apply it right away.");
+    Ok(())
 }
 
 fn restart(enabled: bool) -> Result<(), String> {
