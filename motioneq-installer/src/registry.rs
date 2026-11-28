@@ -222,12 +222,29 @@ pub fn register_apo(dll_path: &str, interface_iid: &str) -> io::Result<()> {
     apo.set_value("MaxInstances", &u32::MAX)?;
     apo.set_value("NumAPOInterfaces", &1u32)?;
     apo.set_value("APOInterface0", &interface_iid.to_string())?;
+
+    // Event Log source for the engine's diagnostics. EventCreate.exe's
+    // messages are just "%1", so Event Viewer shows the engine's text as-is.
+    let (source, _) = root.create_subkey(motioneq_ipc::EVENT_SOURCE_KEY)?;
+    source.set_raw_value(
+        "EventMessageFile",
+        &RegValue { bytes: wide_z(r"%SystemRoot%\System32\EventCreate.exe").into(), vtype: REG_EXPAND_SZ },
+    )?;
+    source.set_value("TypesSupported", &7u32)?;
     Ok(())
+}
+
+fn wide_z(s: &str) -> Vec<u8> {
+    s.encode_utf16().chain([0]).flat_map(|w| w.to_le_bytes()).collect()
 }
 
 pub fn unregister_apo() -> io::Result<()> {
     let root = hklm();
-    for path in [format!(r"{CLSID_KEY}\{APO_CLSID}"), format!(r"{APO_KEY}\{APO_CLSID}")] {
+    for path in [
+        format!(r"{CLSID_KEY}\{APO_CLSID}"),
+        format!(r"{APO_KEY}\{APO_CLSID}"),
+        motioneq_ipc::EVENT_SOURCE_KEY.to_string(),
+    ] {
         match root.delete_subkey_all(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -262,7 +279,9 @@ pub fn reg_restore_section(guid: &str, original: &[RawValue], changed: &[String]
 
 pub fn reg_unregister_section() -> String {
     format!(
-        "[-HKEY_LOCAL_MACHINE\\{CLSID_KEY}\\{APO_CLSID}]\r\n\r\n[-HKEY_LOCAL_MACHINE\\{APO_KEY}\\{APO_CLSID}]\r\n\r\n"
+        "[-HKEY_LOCAL_MACHINE\\{CLSID_KEY}\\{APO_CLSID}]\r\n\r\n[-HKEY_LOCAL_MACHINE\\{APO_KEY}\\{APO_CLSID}]\r\n\r\n\
+         [-HKEY_LOCAL_MACHINE\\{}]\r\n\r\n",
+        motioneq_ipc::EVENT_SOURCE_KEY
     )
 }
 

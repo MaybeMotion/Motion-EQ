@@ -189,14 +189,15 @@ pub fn remove_program_dir() -> Vec<String> {
     later
 }
 
-/// Creates C:\ProgramData\MotionEQ and lets the audio engine (LOCAL SERVICE,
-/// S-1-5-19) write its log there.
+/// Creates C:\ProgramData\MotionEQ and lets the audio engine write its log
+/// there: LOCAL SERVICE (S-1-5-19), plus the "write restricted" group
+/// (S-1-5-33) in case the engine runs with a write-restricted token.
 pub fn prepare_data_dirs() -> Result<(), String> {
     for d in [motioneq_ipc::DATA_DIR, motioneq_ipc::BACKUP_DIR, motioneq_ipc::LOG_DIR] {
         std::fs::create_dir_all(d).map_err(|e| format!("can't create {d}: {e}"))?;
     }
     let out = std::process::Command::new("icacls")
-        .args([motioneq_ipc::LOG_DIR, "/grant", "*S-1-5-19:(OI)(CI)M", "/Q"])
+        .args([motioneq_ipc::LOG_DIR, "/grant", "*S-1-5-19:(OI)(CI)M", "*S-1-5-33:(OI)(CI)M", "/Q"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("icacls: {e}"))?;

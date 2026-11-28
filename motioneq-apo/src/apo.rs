@@ -41,8 +41,24 @@ pub struct Apo {
     channels: AtomicU32,
 }
 
+/// How many instances to announce in the Event Log (the engine may create
+/// several per stream).
+static ANNOUNCE: AtomicU32 = AtomicU32::new(3);
+
 impl Apo {
     pub fn new() -> Self {
+        if log::take_one(&ANNOUNCE) {
+            log::event(&format!(
+                "instance created in {} (account: {}, DLL {}.{})",
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| "?".into()),
+                log::account(),
+                motioneq_ipc::APO_MAJOR_VERSION,
+                motioneq_ipc::APO_MINOR_VERSION
+            ));
+        }
         Apo {
             config: Mutex::new(Config::default()),
             locked: AtomicBool::new(false),
@@ -151,7 +167,7 @@ impl IAudioProcessingObject_Impl for Apo_Impl {
             }
             cfg.endpoint = store.and_then(read_endpoint).unwrap_or_else(|| "unknown".into());
             cfg.initialized = true;
-            log::line(&format!(
+            log::event(&format!(
                 "Initialize ({kind}{}) for endpoint {}",
                 if discovery { ", discovery only" } else { "" },
                 cfg.endpoint
@@ -205,13 +221,19 @@ impl IAudioProcessingObjectConfiguration_Impl for Apo_Impl {
                 .store(fin.dwSamplesPerFrame * fin.dwBytesPerSampleContainer, Ordering::Relaxed);
             self.max_frames
                 .store(input.u32MaxFrameCount.min(output.u32MaxFrameCount), Ordering::Relaxed);
+            let mut marker_note = String::new();
             if cfg.marker == 0 {
-                cfg.marker = open_marker(&cfg.endpoint);
+                let (handle, note) = open_marker(&cfg.endpoint);
+                cfg.marker = handle;
+                if handle == 0 {
+                    log::warn(&format!("couldn't create the engine marker: {note}"));
+                }
+                marker_note = note;
             }
             self.locked.store(true, Ordering::Release);
 
-            log::line(&format!(
-                "LockForProcess: {} Hz, {} ch, {}-bit {}, up to {} frames, buffers {}",
+            log::event(&format!(
+                "LockForProcess: {} Hz, {} ch, {}-bit {}, up to {} frames, buffers {}; marker: {marker_note}",
                 fin.fFramesPerSecond,
                 fin.dwSamplesPerFrame,
                 fin.dwValidBitsPerSample,
@@ -337,14 +359,19 @@ fn check_format(opposite: Ref<IAudioMediaType>, requested: Ref<IAudioMediaType>)
 /// Creates the marker the installer's status check looks for. Global needs
 /// SeCreateGlobalPrivilege, which the audio engine has; the self-test (a
 /// normal user process) falls back to the session-local namespace.
-fn open_marker(endpoint: &str) -> isize {
+fn open_marker(endpoint: &str) -> (isize, String) {
+    let mut notes = Vec::new();
     for global in [true, false] {
-        let name = HSTRING::from(motioneq_ipc::active_marker_name(global, endpoint));
-        if let Ok(h) = unsafe { CreateEventW(None, true, false, &name) } {
-            return h.0 as isize;
+        let name = motioneq_ipc::active_marker_name(global, endpoint);
+        match unsafe { CreateEventW(None, true, false, &HSTRING::from(name.as_str())) } {
+            Ok(h) => {
+                notes.push(format!("created {name}"));
+                return (h.0 as isize, notes.join("; "));
+            }
+            Err(e) => notes.push(format!("{name} failed ({e})")),
         }
     }
-    0
+    (0, notes.join("; "))
 }
 
 fn close_marker(marker: &mut isize) {

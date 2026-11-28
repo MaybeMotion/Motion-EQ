@@ -17,7 +17,12 @@ pub const APO_COPYRIGHT: &str = "MotionEQ, part of the Motion suite";
 
 /// The APO's version as registered with the audio engine.
 pub const APO_MAJOR_VERSION: u32 = 0;
-pub const APO_MINOR_VERSION: u32 = 2;
+pub const APO_MINOR_VERSION: u32 = 3;
+
+/// Windows Event Log source the APO reports under (Application log).
+pub const EVENT_SOURCE: &str = "MotionEQ";
+/// Registry key that registers that source.
+pub const EVENT_SOURCE_KEY: &str = r"SYSTEM\CurrentControlSet\Services\EventLog\Application\MotionEQ";
 
 /// Where the elevated installer puts the APO DLL. It must be outside the
 /// user profile, because the audio engine (LOCAL SERVICE) cannot read

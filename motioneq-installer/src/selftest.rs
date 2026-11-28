@@ -89,10 +89,22 @@ impl Report {
 pub fn run(dll: &Path) -> bool {
     println!("Self-test of {}", dll.display());
     let mut r = Report { failures: 0 };
+    // Send the engine's diagnostics to a scratch file (and not to the
+    // Windows Event Log) while testing.
+    let log = std::env::temp_dir().join("motioneq-selftest.log");
+    let _ = std::fs::remove_file(&log);
+    std::env::set_var("MOTIONEQ_APO_LOG", &log);
     match unsafe { exercise(dll, &mut r) } {
-        Ok(()) => {}
+        Ok(()) => {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            r.check(
+                text.contains("instance created") && text.contains("Initialize") && text.contains("LockForProcess"),
+                "writes its diagnostic log",
+            );
+        }
         Err(e) => r.check(false, &format!("stopped early: {e}")),
     }
+    std::env::remove_var("MOTIONEQ_APO_LOG");
     if r.failures == 0 {
         println!("Self-test passed.");
     } else {
