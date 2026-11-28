@@ -41,6 +41,22 @@ Graphic EQ accuracy: the filters' gains are solved so the combined curve
 passes through the sliders (regularised least squares, see
 `motioneq-dsp/src/graphic.rs`).
 
+### Parametric EQ and importing (Stage 5)
+
+The **Parametric EQ** tab holds up to 32 filters (peak, low/high shelf,
+low/high pass, notch) on an interactive graph: drag a point (frequency and
+gain; for low/high pass, height sets the resonance Q), scroll over it for Q,
+double-click empty space to add, right-click for type/on-off/delete, Delete
+key removes. The editor below takes exact values.
+
+**Import** reads Equalizer APO text, which is what Peace imports and what
+AutoEQ publishes: `ParametricEQ.txt`, `FixedBandEQ.txt` and `GraphicEQ.txt`
+(the last becomes 31-band graphic settings). Ways in: the Import button,
+dragging the file onto the window, copying the text and pressing **Ctrl+V**
+in MotionEQ, or `MotionEQ.exe --import "file.txt"`. Every import (and Reset)
+can be undone from the notice that appears. Lines MotionEQ can't use
+(convolution, channel routing, delays) are listed, never dropped silently.
+
 ## Engine preset file (Stage 3, now a fallback)
 
 The engine reads `C:\ProgramData\MotionEQ\engine\preset.txt` each time audio

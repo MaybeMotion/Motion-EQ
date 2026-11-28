@@ -989,6 +989,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "toml",
+ "windows",
  "winresource",
 ]
 

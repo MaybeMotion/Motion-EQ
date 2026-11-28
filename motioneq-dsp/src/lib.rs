@@ -13,6 +13,7 @@
 pub mod biquad;
 pub mod filter;
 pub mod graphic;
+pub mod import;
 pub mod limiter;
 pub mod presets;
 pub mod processor;

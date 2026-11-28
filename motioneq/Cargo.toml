@@ -27,3 +27,8 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 # raw-window-handle: gets the window's HWND for Mica and the title bar.
 raw-window-handle = "0.6"
+
+# windows: the same Microsoft bindings the suite uses (here: the Open dialog).
+[dependencies.windows]
+version = "0.62"
+features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"]

@@ -2,9 +2,18 @@
 //! Unknown or missing values fall back to defaults, so the file can be edited
 //! by hand and older files keep working as settings are added.
 
-use motioneq_dsp::{EqSettings, GraphicLayout};
+use motioneq_dsp::filter::{FilterKind, FilterParams};
+use motioneq_dsp::{EqSettings, GraphicLayout, MAX_FILTERS};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+/// A new identity for a parametric filter (for the UI only).
+pub fn next_id() -> u32 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Slider range of the graphic EQ, in dB.
 pub const GRAPHIC_RANGE_DB: f32 = 12.0;
@@ -32,14 +41,95 @@ pub struct Settings {
     pub eq: EqConfig,
 }
 
+/// Graphic sliders or freely placed filters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EqMode {
+    #[default]
+    Graphic,
+    Parametric,
+}
+
+/// Filter shapes, as written in the settings file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Peak,
+    LowShelf,
+    HighShelf,
+    LowPass,
+    HighPass,
+    Notch,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 6] = [Kind::Peak, Kind::LowShelf, Kind::HighShelf, Kind::LowPass, Kind::HighPass, Kind::Notch];
+
+    pub fn dsp(self) -> FilterKind {
+        match self {
+            Kind::Peak => FilterKind::Peak,
+            Kind::LowShelf => FilterKind::LowShelf,
+            Kind::HighShelf => FilterKind::HighShelf,
+            Kind::LowPass => FilterKind::LowPass,
+            Kind::HighPass => FilterKind::HighPass,
+            Kind::Notch => FilterKind::Notch,
+        }
+    }
+
+    pub fn from_dsp(k: FilterKind) -> Self {
+        Kind::ALL.into_iter().find(|x| x.dsp() == k).unwrap_or(Kind::Peak)
+    }
+
+    pub fn name(self) -> &'static str {
+        self.dsp().name()
+    }
+
+    pub fn uses_gain(self) -> bool {
+        self.dsp().uses_gain()
+    }
+}
+
+/// One parametric filter.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParamFilter {
+    pub kind: Kind,
+    pub freq: f32,
+    pub gain: f32,
+    pub q: f32,
+    pub enabled: bool,
+    /// Identity for the UI (selection, animation); not saved.
+    #[serde(skip)]
+    pub id: u32,
+}
+
+impl Default for ParamFilter {
+    fn default() -> Self {
+        ParamFilter { kind: Kind::Peak, freq: 1000.0, gain: 0.0, q: 1.0, enabled: true, id: 0 }
+    }
+}
+
+impl ParamFilter {
+    pub fn to_dsp(&self) -> FilterParams {
+        FilterParams { kind: self.kind.dsp(), freq_hz: self.freq, gain_db: self.gain, q: self.q, enabled: self.enabled }.sanitized()
+    }
+
+    pub fn from_dsp(f: &FilterParams, id: u32) -> Self {
+        ParamFilter { kind: Kind::from_dsp(f.kind), freq: f.freq_hz, gain: f.gain_db, q: f.q, enabled: f.enabled, id }
+    }
+}
+
 /// The EQ as the user set it up.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EqConfig {
-    /// 10 or 31.
+    pub mode: EqMode,
+    /// Graphic mode: 10 or 31.
     pub bands: u8,
     pub gains10: Vec<f32>,
     pub gains31: Vec<f32>,
+    /// Parametric mode's filters (at most `MAX_FILTERS`).
+    pub filters: Vec<ParamFilter>,
     pub preamp_db: f32,
     /// Keep the preamp at exactly the level that prevents clipping.
     pub auto_preamp: bool,
@@ -63,9 +153,11 @@ impl Default for Settings {
 impl Default for EqConfig {
     fn default() -> Self {
         Self {
+            mode: EqMode::Graphic,
             bands: 10,
             gains10: vec![0.0; 10],
             gains31: vec![0.0; 31],
+            filters: Vec::new(),
             preamp_db: 0.0,
             auto_preamp: true,
             bypass: false,
@@ -112,12 +204,43 @@ impl EqConfig {
             self.preamp_db = 0.0;
         }
         self.preamp_db = self.preamp_db.clamp(-24.0, 6.0);
+        self.filters.truncate(MAX_FILTERS);
+        for f in self.filters.iter_mut() {
+            let clean = f.to_dsp();
+            f.freq = clean.freq_hz;
+            f.gain = clean.gain_db;
+            f.q = clean.q;
+        }
+        self.renumber();
+    }
+
+    /// Gives every filter a fresh UI identity.
+    pub fn renumber(&mut self) {
+        for f in self.filters.iter_mut() {
+            f.id = next_id();
+        }
+    }
+
+    /// The filters (no preamp) for the current mode.
+    pub fn filters_only(&self) -> EqSettings {
+        match self.mode {
+            EqMode::Graphic => self.layout().settings(self.gains(), 0.0),
+            EqMode::Parametric => {
+                let list: Vec<FilterParams> = self.filters.iter().map(|f| f.to_dsp()).collect();
+                EqSettings::with_filters(0.0, &list)
+            }
+        }
+    }
+
+    /// The preamp that exactly prevents clipping for the current mode.
+    pub fn suggested_preamp(&self) -> f32 {
+        self.filters_only().suggested_preamp_db()
     }
 
     /// The preamp the engine should use (automatic or the user's).
     pub fn effective_preamp(&self) -> f32 {
         if self.auto_preamp {
-            self.layout().settings(self.gains(), 0.0).suggested_preamp_db()
+            self.suggested_preamp()
         } else {
             self.preamp_db
         }
@@ -125,7 +248,8 @@ impl EqConfig {
 
     /// What the engine runs.
     pub fn to_engine(&self) -> EqSettings {
-        let mut s = self.layout().settings(self.gains(), self.effective_preamp());
+        let mut s = self.filters_only();
+        s.preamp_db = self.effective_preamp();
         s.bypass = self.bypass;
         s.limiter = self.limiter;
         s
@@ -198,5 +322,27 @@ mod tests {
         eq.auto_preamp = false;
         eq.preamp_db = 0.0;
         assert!(eq.to_engine().may_clip());
+    }
+
+    #[test]
+    fn parametric_mode_round_trips_through_the_file() {
+        let mut s = Settings::default();
+        s.eq.mode = EqMode::Parametric;
+        s.eq.filters = vec![
+            ParamFilter { kind: Kind::LowShelf, freq: 105.0, gain: 5.6, q: 0.7, ..Default::default() },
+            ParamFilter { kind: Kind::Notch, freq: 60.0, gain: 0.0, q: 8.0, enabled: false, ..Default::default() },
+        ];
+        let text = toml::to_string_pretty(&s).unwrap();
+        assert!(text.contains("low_shelf") && text.contains("parametric"), "{text}");
+        let mut back: Settings = toml::from_str(&text).unwrap();
+        back.eq.tidy();
+        assert_eq!(back.eq.mode, EqMode::Parametric);
+        assert_eq!(back.eq.filters.len(), 2);
+        assert_eq!(back.eq.filters[1].kind, Kind::Notch);
+        assert!(!back.eq.filters[1].enabled);
+        assert_ne!(back.eq.filters[0].id, back.eq.filters[1].id);
+        let engine = back.eq.to_engine();
+        assert_eq!(engine.filter_count, 2);
+        assert!(engine.preamp_db <= -5.5, "auto preamp covers the shelf");
     }
 }

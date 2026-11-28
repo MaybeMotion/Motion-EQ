@@ -5,6 +5,7 @@ mod app;
 mod brand;
 mod brand_draw;
 mod engine;
+mod filedialog;
 mod settings;
 mod ui;
 

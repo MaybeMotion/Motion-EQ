@@ -1,9 +1,11 @@
 //! The MotionEQ window: state, theme and backdrop (as MotionHub does), the
-//! header with live status, the graphic EQ page and the Settings page.
+//! header with live status, the Graphic / Parametric EQ pages, importing EQ
+//! files, and the Settings page.
 //!
 //! Nothing repaints while idle: the window wakes for input, animations, the
 //! level meter while audio flows, and a status check about once a second.
 
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, Layout, Margin, Rect, RichText, Sense, Stroke, Ui};
@@ -11,21 +13,33 @@ use motion_theme::Theme;
 use motion_ui::anim;
 use motion_ui::style::{self, mix, regular, semibold, Palette};
 use motion_ui::widgets::{self, ButtonKind};
+use motioneq_dsp::import::{self, ImportedEq};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::engine::{Engine, Live, Status};
-use crate::settings::{Animations, Settings};
-use crate::ui::{self, graphic::GraphicView, Glyph};
+use crate::settings::{next_id, Animations, EqConfig, EqMode, ParamFilter, Settings, GRAPHIC_RANGE_DB};
+use crate::ui::{self, graphic::GraphicView, parametric::ParametricView, Glyph};
 
 const THEME_FADE_SECS: f64 = 0.35;
 /// New page: fade in while drifting up into place (as MotionHub).
 const PAGE_SECS: f64 = 0.28;
 const SAVE_DELAY: f64 = 0.6;
+const TOAST_SECS: f64 = 8.0;
+const TOAST_FADE: f64 = 0.25;
 
 #[derive(Clone, Copy, PartialEq)]
 enum View {
     Eq,
     Settings,
+}
+
+/// A notice at the bottom of the window, optionally with Undo.
+struct Toast {
+    text: String,
+    detail: String,
+    /// The EQ before the change, for Undo.
+    undo: Option<EqConfig>,
+    since: f64,
 }
 
 pub struct EqApp {
@@ -43,8 +57,11 @@ pub struct EqApp {
 
     engine: Engine,
     graphic: GraphicView,
+    parametric: ParametricView,
     view: View,
     view_since: f64,
+    /// When the Graphic/Parametric mode last changed (page fade).
+    mode_since: f64,
     save_at: Option<f64>,
     last_frame: f64,
     /// Output level shown in the meter (1.0 = 0 dBFS), decaying smoothly.
@@ -53,6 +70,10 @@ pub struct EqApp {
     clip_until: f64,
     live: Live,
     suite_rx: Receiver<motion_theme::suite::Suite>,
+    toast: Option<Toast>,
+    file_rx: Option<Receiver<Option<PathBuf>>>,
+    /// `--import <file>` from the command line, done on the first frame.
+    pending_import: Option<PathBuf>,
 }
 
 impl EqApp {
@@ -96,9 +117,11 @@ impl EqApp {
             brand: crate::brand::texture(&ctx),
             engine,
             graphic: GraphicView::default(),
+            parametric: ParametricView::default(),
             // `--settings` opens straight to Settings (used by the tray in Stage 6).
             view: if std::env::args().any(|a| a == "--settings") { View::Settings } else { View::Eq },
             view_since: f64::NEG_INFINITY,
+            mode_since: f64::NEG_INFINITY,
             save_at: None,
             last_frame: 0.0,
             meter: 0.0,
@@ -112,6 +135,12 @@ impl EqApp {
                     wake.request_repaint();
                 });
                 rx
+            },
+            toast: None,
+            file_rx: None,
+            pending_import: {
+                let args: Vec<String> = std::env::args().collect();
+                args.iter().position(|a| a == "--import").and_then(|i| args.get(i + 1)).map(PathBuf::from)
             },
         };
         app.apply_theme(&ctx);
@@ -128,7 +157,7 @@ impl EqApp {
         self.target_pal = Palette::from_theme(&self.current_theme());
         self.pal = self.target_pal.clone();
         self.fade_from = None;
-        self.pal.apply_to(ctx);
+        ui::apply_palette(ctx, &self.pal);
         self.apply_backdrop();
     }
 
@@ -148,7 +177,7 @@ impl EqApp {
         self.target_pal = Palette::from_theme(&self.current_theme());
         if self.fade_from.is_none() {
             self.pal = self.target_pal.clone();
-            self.pal.apply_to(ctx);
+            ui::apply_palette(ctx, &self.pal);
         }
         self.apply_backdrop();
         ctx.request_repaint();
@@ -182,7 +211,7 @@ impl EqApp {
         } else {
             ctx.request_repaint();
         }
-        self.pal.apply_to(ctx);
+        ui::apply_palette(ctx, &self.pal);
     }
 
     fn write_suite(&self) {
@@ -235,6 +264,103 @@ impl EqApp {
         if self.view != view {
             self.view = view;
             self.view_since = now;
+        }
+    }
+
+    fn notify(&mut self, text: impl Into<String>, detail: impl Into<String>, undo: Option<EqConfig>, now: f64) {
+        self.toast = Some(Toast { text: text.into(), detail: detail.into(), undo, since: now });
+    }
+
+    // ------------------------------------------------------------ import
+
+    /// Imports EQ text (a file's contents or pasted text). `source` names it
+    /// in the notice.
+    fn import_text(&mut self, text: &str, source: &str, now: f64) {
+        let parsed = match import::parse(text) {
+            Ok(p) => p,
+            Err(e) => {
+                self.notify(format!("Couldn't import {source}"), e, None, now);
+                return;
+            }
+        };
+        let before = self.settings.eq.clone();
+        let eq = &mut self.settings.eq;
+        let summary = match &parsed.eq {
+            ImportedEq::Parametric(list) => {
+                eq.mode = EqMode::Parametric;
+                eq.filters = list.iter().map(|f| ParamFilter::from_dsp(f, next_id())).collect();
+                self.parametric.selected = None;
+                format!("{} filter{}", list.len(), if list.len() == 1 { "" } else { "s" })
+            }
+            ImportedEq::Graphic(points) => {
+                eq.mode = EqMode::Graphic;
+                eq.bands = 31;
+                eq.gains31 = import::graphic_to_31(points, GRAPHIC_RANGE_DB);
+                format!("a GraphicEQ curve ({} points) as 31 bands", points.len())
+            }
+        };
+        let mut detail = Vec::new();
+        if let Some(p) = parsed.preamp_db {
+            if eq.auto_preamp {
+                detail.push(format!("Auto preamp is on, so MotionEQ sets it ({} instead of the file's {}).", ui::db_text(eq.effective_preamp()), ui::db_text(p)));
+            } else {
+                eq.preamp_db = p.clamp(-24.0, 6.0);
+                detail.push(format!("Preamp set to {}.", ui::db_text(eq.preamp_db)));
+            }
+        }
+        detail.extend(parsed.notes.iter().take(3).cloned());
+        if parsed.notes.len() > 3 {
+            detail.push(format!("…and {} more note(s).", parsed.notes.len() - 3));
+        }
+        self.mode_since = now;
+        self.go(View::Eq, now);
+        self.eq_changed(now);
+        self.notify(format!("Imported {summary} from {source}"), detail.join(" "), Some(before), now);
+    }
+
+    fn import_file(&mut self, path: &std::path::Path, now: f64) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "the file".into());
+        match std::fs::read(path) {
+            Ok(bytes) if bytes.len() <= 1_000_000 => {
+                let text = decode_text(&bytes);
+                self.import_text(&text, &name, now);
+            }
+            Ok(_) => self.notify(format!("Couldn't import {name}"), "It's too big to be an EQ file.", None, now),
+            Err(e) => self.notify(format!("Couldn't open {name}"), e.to_string(), None, now),
+        }
+    }
+
+    /// Dropped files, Ctrl+V with EQ text, and the Open dialog's answer.
+    fn handle_import_input(&mut self, ctx: &egui::Context, now: f64) {
+        if let Some(path) = self.pending_import.take() {
+            self.import_file(&path, now);
+            // Automated UI checks: show the editor with a filter selected.
+            if std::env::var_os("MOTIONEQ_TEST_SELECT").is_some() {
+                self.parametric.selected = self.settings.eq.filters.first().map(|f| f.id);
+            }
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if let Some(path) = dropped.first() {
+            self.import_file(path, now);
+        }
+        if !ctx.egui_wants_keyboard_input() {
+            let pasted: Option<String> = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Paste(s) => Some(s.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(text) = pasted {
+                self.import_text(&text, "the clipboard", now);
+            }
+        }
+        if let Some(rx) = &self.file_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.file_rx = None;
+                if let Some(path) = result {
+                    self.import_file(&path, now);
+                }
+            }
         }
     }
 
@@ -302,7 +428,11 @@ impl EqApp {
             return (pal.danger, "Engine not installed".into(), "Install it with motioneq-installer (see Settings).".into());
         }
         let Some(_) = &s.device else {
-            return (warn, "No playback device".into(), String::new());
+            return (
+                warn,
+                "No playback device".into(),
+                "Windows reports no playback device. If you have speakers or headphones connected, Windows Audio may be stopped:\nrun  Start-Service Audiosrv  in an administrator PowerShell.".into(),
+            );
         };
         if !s.on_device {
             return (warn, format!("Not on {device}"), "MotionEQ isn't installed on the default playback device.".into());
@@ -344,111 +474,185 @@ impl EqApp {
 
     fn eq_page(&mut self, ui: &mut Ui, now: f64, dt: f32) {
         let pal = self.pal.clone();
+        let parametric = self.settings.eq.mode == EqMode::Parametric;
+
+        // Mode tabs, and the actions for the current mode.
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Graphic EQ").font(semibold(22.0)).color(pal.text));
-                ui.label(RichText::new("Drag a band. Double-click resets it, the wheel nudges it.").font(regular(12.5)).color(pal.muted));
-            });
+            let mut sel = if parametric { 1 } else { 0 };
+            if ui::tabs(ui, &pal, "mode", &["Graphic EQ", "Parametric EQ"], &mut sel, self.reduced) {
+                self.settings.eq.mode = if sel == 1 { EqMode::Parametric } else { EqMode::Graphic };
+                self.mode_since = now;
+                self.eq_changed(now);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::button(ui, &pal, "Reset", ButtonKind::Secondary).on_hover_text("All bands back to 0 dB").clicked() {
-                    for g in self.settings.eq.gains_mut().iter_mut() {
-                        *g = 0.0;
+                if widgets::button(ui, &pal, "Reset", ButtonKind::Secondary)
+                    .on_hover_text(if parametric { "Remove every filter" } else { "All bands back to 0 dB" })
+                    .clicked()
+                {
+                    let before = self.settings.eq.clone();
+                    if parametric {
+                        self.settings.eq.filters.clear();
+                    } else {
+                        for g in self.settings.eq.gains_mut().iter_mut() {
+                            *g = 0.0;
+                        }
                     }
-                    self.eq_changed(now);
+                    if before != self.settings.eq {
+                        self.eq_changed(now);
+                        self.notify(if parametric { "Removed every filter" } else { "All bands are back at 0 dB" }, "", Some(before), now);
+                    }
                 }
                 ui.add_space(8.0);
-                let mut sel = if self.settings.eq.bands == 31 { 1 } else { 0 };
-                if widgets::segmented(ui, &pal, "bands", &["10 bands", "31 bands"], &mut sel, self.reduced) {
-                    self.settings.eq.bands = if sel == 1 { 31 } else { 10 };
-                    self.eq_changed(now);
+                if widgets::button(ui, &pal, "Import…", ButtonKind::Secondary)
+                    .on_hover_text("Import an AutoEQ / Equalizer APO / Peace .txt file.\nYou can also drag a file onto this window, or copy the text and press Ctrl+V here.")
+                    .clicked()
+                    && self.file_rx.is_none()
+                {
+                    self.file_rx = Some(crate::filedialog::open_eq_file(self.hwnd));
+                }
+                if !parametric {
+                    ui.add_space(8.0);
+                    let mut sel = if self.settings.eq.bands == 31 { 1 } else { 0 };
+                    if widgets::segmented(ui, &pal, "bands", &["10 bands", "31 bands"], &mut sel, self.reduced) {
+                        self.settings.eq.bands = if sel == 1 { 31 } else { 10 };
+                        self.eq_changed(now);
+                    }
                 }
             });
         });
-        ui.add_space(14.0);
+        let hint = if parametric {
+            "Drag a point to move a filter, scroll over it to change its width, double-click to add, right-click for more."
+        } else {
+            "Drag a band. Double-click resets it, the wheel nudges it."
+        };
+        ui.label(RichText::new(hint).font(regular(12.5)).color(pal.muted));
+        ui.add_space(12.0);
+
+        // The page body fades when switching modes.
+        let fade = anim::ease_out_cubic(anim::progress(now, self.mode_since, PAGE_SECS, self.reduced));
+        if fade < 1.0 {
+            ui.ctx().request_repaint();
+        }
+        ui.set_opacity(fade);
 
         let bypass_t = ui.ctx().animate_bool_with_time(egui::Id::unique("bypass-dim"), self.settings.eq.bypass, if self.reduced { 0.0 } else { 0.25 });
-        let output_h = 168.0;
-        let eq_h = (ui.available_height() - output_h - 16.0).max(220.0);
+        let strip_h = 64.0;
+        let editor_h = if parametric { 104.0 } else { 0.0 };
+        let gaps = if parametric { 28.0 } else { 14.0 };
+        let graph_h = (ui.available_height() - strip_h - editor_h - gaps).max(200.0);
         let width = ui.available_width();
-        ui.allocate_ui(vec2(width, eq_h), |ui| {
+        ui.allocate_ui(vec2(width, graph_h), |ui| {
             egui::Frame::new()
                 .fill(widgets::card_fill(&pal))
                 .stroke(Stroke::new(1.0, pal.border))
                 .corner_radius(CornerRadius::same(14))
                 .inner_margin(Margin { left: 12, right: 20, top: 10, bottom: 8 })
                 .show(ui, |ui| {
-                    ui.set_min_size(vec2(width - 34.0, eq_h - 20.0));
-                    let layout = self.settings.eq.layout();
-                    let gains = self.settings.eq.gains_mut();
-                    if self.graphic.show(ui, &pal, self.reduced, layout, gains, bypass_t, now, dt) {
-                        self.eq_changed(now);
+                    ui.set_min_size(vec2(width - 34.0, graph_h - 20.0));
+                    if parametric {
+                        let reduced = self.reduced;
+                        if self.parametric.graph(ui, &pal, reduced, &mut self.settings.eq.filters, bypass_t, now, dt) {
+                            self.eq_changed(now);
+                        }
+                    } else {
+                        let layout = self.settings.eq.layout();
+                        let gains = self.settings.eq.gains_mut();
+                        if self.graphic.show(ui, &pal, self.reduced, layout, gains, bypass_t, now, dt) {
+                            self.eq_changed(now);
+                        }
                     }
                 });
         });
-        ui.add_space(16.0);
-        self.output_card(ui, &pal, now);
+        if parametric {
+            ui.add_space(14.0);
+            ui.allocate_ui(vec2(width, editor_h), |ui| {
+                egui::Frame::new()
+                    .fill(widgets::card_fill(&pal))
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.set_min_size(vec2(width - 34.0, editor_h - 26.0));
+                        let reduced = self.reduced;
+                        if self.parametric.editor(ui, &pal, reduced, &mut self.settings.eq.filters) {
+                            self.eq_changed(now);
+                        }
+                    });
+            });
+        }
+        ui.add_space(14.0);
+        self.output_strip(ui, &pal, now);
     }
 
-    fn output_card(&mut self, ui: &mut Ui, pal: &Palette, now: f64) {
-        let suggested = self.settings.eq.layout().settings(self.settings.eq.gains(), 0.0).suggested_preamp_db();
+    /// Preamp (with Auto) and clipping protection, in one slim card.
+    fn output_strip(&mut self, ui: &mut Ui, pal: &Palette, now: f64) {
+        let suggested = self.settings.eq.suggested_preamp();
         let engine_settings = self.settings.eq.to_engine();
         let headroom = engine_settings.headroom_db();
-        widgets::card(ui, pal, |ui| {
-            let auto = self.settings.eq.auto_preamp;
-            let desc = if auto {
-                "Automatic: always exactly low enough that loud music can't clip.".to_string()
-            } else {
-                format!("Lower it if loud music distorts. Suggested: {}.", ui::db_text(suggested))
-            };
-            let mut changed = false;
-            widgets::row(ui, pal, "Preamp", &desc, |ui| {
-                let mut a = auto;
-                if widgets::toggle(ui, pal, &mut a, self.reduced).changed() {
-                    self.settings.eq.auto_preamp = a;
-                    if !a {
-                        self.settings.eq.preamp_db = suggested;
+        let clipping_now = now < self.clip_until;
+        let mut changed = false;
+        egui::Frame::new()
+            .fill(widgets::card_fill(pal))
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::symmetric(18, 0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_height(62.0);
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let auto = self.settings.eq.auto_preamp;
+                    ui.label(RichText::new("Preamp").font(semibold(14.0)).color(pal.text));
+                    ui.label(RichText::new(ui::db_text(engine_settings.preamp_db)).font(semibold(13.0)).color(pal.muted));
+                    let mut v = engine_settings.preamp_db;
+                    let tip = if auto {
+                        "Automatic: always exactly low enough that loud music can't clip. Turn Auto off to set it yourself.".to_string()
+                    } else {
+                        format!("Lower it if loud music distorts. Suggested: {} (double-click the slider).", ui::db_text(suggested))
+                    };
+                    if ui::hslider(ui, pal, "preamp", &mut v, -24.0..=6.0, 0.0, suggested, 190.0, !auto).on_hover_text(tip).changed() {
+                        self.settings.eq.preamp_db = v;
+                        changed = true;
                     }
-                    changed = true;
-                }
-                ui.label(RichText::new("Auto").font(semibold(13.0)).color(pal.muted));
-                ui.add_space(10.0);
-                let mut v = engine_settings.preamp_db;
-                if ui::hslider(ui, pal, "preamp", &mut v, -24.0..=6.0, 0.0, suggested, 200.0, !auto).changed() {
-                    self.settings.eq.preamp_db = v;
-                    changed = true;
-                }
-                ui.label(RichText::new(ui::db_text(engine_settings.preamp_db)).font(semibold(13.0)).color(pal.text));
+                    let mut a = auto;
+                    ui.label(RichText::new("Auto").font(semibold(13.0)).color(pal.muted));
+                    if widgets::toggle(ui, pal, &mut a, self.reduced).changed() {
+                        self.settings.eq.auto_preamp = a;
+                        if !a {
+                            self.settings.eq.preamp_db = suggested;
+                        }
+                        changed = true;
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let mut on = self.settings.eq.limiter;
+                        if widgets::toggle(ui, pal, &mut on, self.reduced)
+                            .on_hover_text("A safety net on the output: smooth, no added delay.")
+                            .changed()
+                        {
+                            self.settings.eq.limiter = on;
+                            changed = true;
+                        }
+                        ui.label(RichText::new("Clipping protection").font(semibold(14.0)).color(pal.text));
+                        if clipping_now && self.settings.eq.limiter {
+                            ui.label(RichText::new("Clipping caught").font(semibold(12.5)).color(pal.danger))
+                                .on_hover_text("Something would have clipped just now; protection kept it clean.");
+                        } else if headroom > 0.05 {
+                            ui.label(RichText::new(format!("May clip by {}", ui::db_text(headroom))).font(semibold(12.5)).color(ui::warning(pal)))
+                                .on_hover_text("Loud music can go over full scale. Protection will catch it; Auto preamp avoids it.");
+                        }
+                    });
+                });
             });
-            widgets::divider(ui, pal);
-            let clipping_now = now < self.clip_until;
-            let (desc, ok) = if clipping_now && self.settings.eq.limiter {
-                ("Clipping caught just now: protection kept it clean.".to_string(), false)
-            } else if headroom > 0.05 {
-                (format!("Loud music can go {} over full scale. Protection will catch it; Auto preamp avoids it.", ui::db_text(headroom)), false)
-            } else {
-                ("A safety net on the output: smooth, no added delay.".to_string(), true)
-            };
-            let _ = ok;
-            widgets::row(ui, pal, "Clipping protection", &desc, |ui| {
-                let mut on = self.settings.eq.limiter;
-                if widgets::toggle(ui, pal, &mut on, self.reduced).changed() {
-                    self.settings.eq.limiter = on;
-                    changed = true;
-                }
-                if headroom > 0.05 || clipping_now {
-                    let c = if clipping_now { pal.danger } else { ui::warning(pal) };
-                    ui.label(RichText::new(if clipping_now { "Clipping" } else { "May clip" }).font(semibold(12.5)).color(c));
-                }
-            });
-            if changed {
-                self.eq_changed(now);
-            }
-        });
+        if changed {
+            self.eq_changed(now);
+        }
     }
 
     // ------------------------------------------------------------ settings page
 
-    fn settings_page(&mut self, ui: &mut Ui, now: f64) {
+    fn settings_page(&mut self, ui: &mut Ui) {
         let pal = self.pal.clone();
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -560,16 +764,80 @@ impl EqApp {
 
             widgets::group_label(ui, &pal, "About");
             widgets::card(ui, &pal, |ui| {
-                widgets::info_row(
-                    ui,
-                    &pal,
-                    &format!("MotionEQ {}", crate::VERSION),
-                    &format!("Settings: {}", Settings::path().display()),
-                );
+                widgets::info_row(ui, &pal, &format!("MotionEQ {}", crate::VERSION), &format!("Settings: {}", Settings::path().display()));
             });
             ui.add_space(30.0);
         });
-        let _ = now;
+    }
+
+    // ------------------------------------------------------------ overlays
+
+    fn draw_toast(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(t) = &self.toast else { return };
+        let age = now - t.since;
+        if age > TOAST_SECS {
+            self.toast = None;
+            return;
+        }
+        let appear = if self.reduced {
+            1.0
+        } else {
+            let a_in = anim::ease_out_cubic(((age / TOAST_FADE) as f32).clamp(0.0, 1.0));
+            let a_out = (((TOAST_SECS - age) / TOAST_FADE) as f32).clamp(0.0, 1.0);
+            a_in.min(a_out)
+        };
+        let pal = self.pal.clone();
+        let (text, detail, has_undo) = (t.text.clone(), t.detail.clone(), t.undo.is_some());
+        if ui::toast(ctx, &pal, &text, &detail, has_undo.then_some("Undo"), appear) {
+            if let Some(before) = self.toast.take().and_then(|t| t.undo) {
+                self.settings.eq = before;
+                self.mode_since = now;
+                self.eq_changed(now);
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(if appear < 1.0 { 16 } else { 250 }));
+    }
+
+    /// A soft highlight while a file is dragged over the window.
+    fn draw_drop_hint(&self, ctx: &egui::Context) {
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let t = ctx.animate_bool_with_time(egui::Id::unique("drop-hint"), hovering, if self.reduced { 0.0 } else { 0.18 });
+        if t <= 0.0 {
+            return;
+        }
+        let pal = &self.pal;
+        let rect = ctx.content_rect().shrink(14.0);
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop-layer")));
+        painter.rect_filled(rect, CornerRadius::same(18), pal.background.gamma_multiply(0.82 * t));
+        painter.rect_stroke(rect, CornerRadius::same(18), Stroke::new(2.0, pal.accent.gamma_multiply(t)), egui::StrokeKind::Inside);
+        painter.text(rect.center() - vec2(0.0, 12.0), egui::Align2::CENTER_CENTER, "Drop to import", semibold(22.0), pal.text.gamma_multiply(t));
+        painter.text(
+            rect.center() + vec2(0.0, 18.0),
+            egui::Align2::CENTER_CENTER,
+            "AutoEQ ParametricEQ / GraphicEQ, Equalizer APO or Peace .txt",
+            regular(13.0),
+            pal.muted.gamma_multiply(t),
+        );
+        if t < 1.0 || hovering {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// File text as UTF-8, or UTF-16 with a byte-order mark (Notepad's
+/// "Unicode"), or Windows-1252-ish bytes as a last resort.
+fn decode_text(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let words: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&words);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let words: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&words);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => bytes.iter().map(|b| *b as char).collect(),
     }
 }
 
@@ -627,6 +895,7 @@ impl eframe::App for EqApp {
         self.last_frame = now;
         self.follow_suite(&ctx);
         self.step_theme_fade(&ctx, now);
+        self.handle_import_input(&ctx, now);
 
         // Engine feedback: meter and clipping indicator.
         self.live = self.engine.tick(now);
@@ -660,7 +929,7 @@ impl eframe::App for EqApp {
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(fill).inner_margin(Margin { left: 28, right: 28, top: 22, bottom: 22 }))
+            .frame(egui::Frame::new().fill(fill).inner_margin(Margin { left: 28, right: 28, top: 18, bottom: 20 }))
             .show(ui, |ui| {
                 let t = anim::progress(now, self.view_since, PAGE_SECS, self.reduced);
                 if t < 1.0 {
@@ -672,16 +941,19 @@ impl eframe::App for EqApp {
                 let rect = ui.available_rect_before_wrap().translate(vec2(0.0, drift));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| match self.view {
                     View::Eq => self.eq_page(ui, now, dt),
-                    View::Settings => self.settings_page(ui, now),
+                    View::Settings => self.settings_page(ui),
                 });
             });
+
+        self.draw_toast(&ctx, now);
+        self.draw_drop_hint(&ctx);
 
         // Wake up for the next timed job (save, flush, status, meter decay).
         let mut next: Option<f64> = self.save_at;
         if let Some(d) = self.engine.next_due() {
             next = Some(next.map_or(d, |n| n.min(d)));
         }
-        if self.meter > 0.0 {
+        if self.meter > 0.0 || self.file_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(40));
         } else if let Some(at) = next {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((at - now).max(0.01)));
@@ -694,5 +966,18 @@ impl Drop for EqApp {
     fn drop(&mut self) {
         self.settings.save();
         self.engine.flush_now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_text;
+
+    #[test]
+    fn decodes_common_text_encodings() {
+        assert_eq!(decode_text(b"Preamp: -6 dB"), "Preamp: -6 dB");
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain("Preamp".encode_utf16().flat_map(|w| w.to_le_bytes())).collect();
+        assert_eq!(decode_text(&utf16), "Preamp");
+        assert_eq!(decode_text(&[0x50, 0xB0]), "P°");
     }
 }

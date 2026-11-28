@@ -3,6 +3,7 @@
 //! `motion_ui::widgets`; what's here is specific to MotionEQ.
 
 pub mod graphic;
+pub mod parametric;
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Painter, Pos2, Rect, Response, Sense, Stroke, Ui};
 use motion_ui::style::{mix, regular, semibold, Palette};
@@ -179,6 +180,115 @@ pub fn value_pill(p: &Painter, pal: &Palette, at: Pos2, text: &str, alpha: f32) 
     p.rect_filled(rect.translate(vec2(0.0, 2.0)), CornerRadius::same(8), pal.shadow.gamma_multiply(0.6 * alpha));
     p.rect_filled(rect, CornerRadius::same(8), pal.accent.gamma_multiply(alpha));
     p.galley(rect.center() - galley.size() / 2.0, galley, pal.on_accent.gamma_multiply(alpha));
+}
+
+/// The shared palette, plus MotionEQ's typed fields and right-click menus in
+/// the theme's colours (egui's defaults are plain grey).
+pub fn apply_palette(ctx: &egui::Context, pal: &Palette) {
+    pal.apply_to(ctx);
+    let field = mix(pal.background, pal.surface, 0.55);
+    let card = motion_ui::widgets::card_fill(pal);
+    let (border, text, accent) = (pal.border, pal.text, pal.accent);
+    let shadow = pal.shadow;
+    ctx.global_style_mut(|s| {
+        let v = &mut s.visuals;
+        v.widgets.inactive.weak_bg_fill = field;
+        v.widgets.inactive.bg_fill = field;
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, text);
+        v.widgets.hovered.weak_bg_fill = mix(field, text, 0.06);
+        v.widgets.hovered.bg_fill = mix(field, text, 0.06);
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0, text);
+        v.widgets.active.weak_bg_fill = mix(field, accent, 0.18);
+        v.widgets.active.bg_fill = mix(field, accent, 0.18);
+        v.widgets.active.bg_stroke = Stroke::new(1.0, accent);
+        v.widgets.active.fg_stroke = Stroke::new(1.0, text);
+        v.window_fill = card;
+        v.panel_fill = card;
+        v.window_stroke = Stroke::new(1.0, border);
+        v.window_corner_radius = CornerRadius::same(10);
+        v.menu_corner_radius = CornerRadius::same(10);
+        v.popup_shadow = egui::epaint::Shadow { offset: [0, 4], blur: 18, spread: 0, color: shadow };
+    });
+}
+
+/// Large page tabs with an accent underline that slides between them.
+/// Returns true when the choice changed.
+pub fn tabs(ui: &mut Ui, pal: &Palette, id: &str, labels: &[&str], selected: &mut usize, reduced: bool) -> bool {
+    let font = semibold(22.0);
+    let gap = 26.0;
+    let widths: Vec<f32> = labels
+        .iter()
+        .map(|l| ui.fonts_mut(|f| f.layout_no_wrap(l.to_string(), font.clone(), pal.text).size().x))
+        .collect();
+    let total = widths.iter().sum::<f32>() + gap * (labels.len().saturating_sub(1)) as f32;
+    let (rect, _) = ui.allocate_exact_size(vec2(total, 40.0), Sense::hover());
+    let mut changed = false;
+    let mut x = rect.left();
+    let mut lefts = Vec::new();
+    for (i, label) in labels.iter().enumerate() {
+        let r = Rect::from_min_size(pos2(x, rect.top()), vec2(widths[i], 34.0));
+        let resp = ui.interact(r, egui::Id::unique(("tab", id, i)), Sense::click());
+        if resp.clicked() && *selected != i {
+            *selected = i;
+            changed = true;
+        }
+        let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+        let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), *selected == i, if reduced { 0.0 } else { 0.2 });
+        let col = mix(mix(pal.faint, pal.muted, hover), pal.text, on);
+        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, *label, font.clone(), col);
+        let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        lefts.push(x);
+        x += widths[i] + gap;
+    }
+    // The underline slides between tabs.
+    let pos = ui.ctx().animate_value_with_time(egui::Id::unique(("tab-line", id)), *selected as f32, if reduced { 0.0 } else { 0.24 });
+    let i0 = (pos.floor() as usize).min(labels.len() - 1);
+    let i1 = (i0 + 1).min(labels.len() - 1);
+    let t = pos - i0 as f32;
+    let left = lefts[i0] + (lefts[i1] - lefts[i0]) * t;
+    let width = widths[i0] + (widths[i1] - widths[i0]) * t;
+    let line = Rect::from_min_size(pos2(left, rect.bottom() - 4.0), vec2(width, 3.0));
+    ui.painter().rect_filled(line, CornerRadius::same(2), pal.accent);
+    changed
+}
+
+/// A notice card at the bottom of the window: slides up, optional action
+/// button. Returns true when the action was clicked.
+pub fn toast(ctx: &egui::Context, pal: &Palette, text: &str, detail: &str, action: Option<&str>, appear: f32) -> bool {
+    let mut clicked = false;
+    let screen = ctx.content_rect();
+    let lift = (1.0 - appear) * 24.0;
+    egui::Area::new(egui::Id::unique("toast"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -22.0 + lift))
+        .interactable(true)
+        .show(ctx, |ui| {
+            ui.set_opacity(appear);
+            egui::Frame::new()
+                .fill(motion_ui::widgets::card_fill(pal))
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(CornerRadius::same(14))
+                .shadow(egui::epaint::Shadow { offset: [0, 6], blur: 24, spread: 0, color: pal.shadow })
+                .inner_margin(egui::Margin::symmetric(18, 12))
+                .show(ui, |ui| {
+                    ui.set_max_width((screen.width() - 120.0).min(640.0));
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(text).font(semibold(13.5)).color(pal.text));
+                            if !detail.is_empty() {
+                                ui.add(egui::Label::new(egui::RichText::new(detail).font(regular(12.0)).color(pal.muted)).wrap());
+                            }
+                        });
+                        if let Some(a) = action {
+                            ui.add_space(14.0);
+                            if motion_ui::widgets::button(ui, pal, a, motion_ui::widgets::ButtonKind::Secondary).clicked() {
+                                clicked = true;
+                            }
+                        }
+                    });
+                });
+        });
+    clicked
 }
 
 /// Small faint caption text.
