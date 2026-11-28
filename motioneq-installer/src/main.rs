@@ -10,6 +10,7 @@ mod registry;
 mod selftest;
 mod state;
 mod system;
+mod watch;
 
 use motioneq_ipc::{APO_CLSID, PKEY_FX_ENDPOINT};
 use registry::Plan;
@@ -31,6 +32,9 @@ USAGE
   motioneq-installer uninstall --all           remove MotionEQ completely       (admin)
   motioneq-installer repair                    re-apply MotionEQ where Windows removed it (admin)
   motioneq-installer restart-audio             restart Windows Audio            (admin)
+  motioneq-installer watch [--seconds N] [--show-all]
+                                               restart Windows Audio and show the engine's
+                                               live diagnostics for N seconds (default 60) (admin)
 
 <device> is the number from `list`, `default`, or part of the device's GUID.
 
@@ -55,6 +59,9 @@ fn main() -> ExitCode {
 }
 
 struct Opts {
+    show_all: bool,
+    local: bool,
+    seconds: u64,
     dry_run: bool,
     replace: bool,
     restart: bool,
@@ -68,11 +75,17 @@ fn run(args: &[String]) -> Result<(), String> {
         print!("{HELP}");
         return Ok(());
     };
-    let mut o = Opts { dry_run: false, replace: false, restart: true, all: false, dll: None, positional: Vec::new() };
+    let mut o = Opts { show_all: false, local: false, seconds: 60, dry_run: false, replace: false, restart: true, all: false, dll: None, positional: Vec::new() };
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--dry-run" => o.dry_run = true,
+            "--show-all" => o.show_all = true,
+            "--local" => o.local = true,
+            "--seconds" => {
+                i += 1;
+                o.seconds = args.get(i).and_then(|s| s.parse().ok()).ok_or("--seconds needs a number")?;
+            }
             "--replace" => o.replace = true,
             "--no-restart" => o.restart = false,
             "--all" => o.all = true,
@@ -106,6 +119,11 @@ fn run(args: &[String]) -> Result<(), String> {
         "restart-audio" => {
             require_admin()?;
             restart(true)
+        }
+        "watch" if o.local => watch::run(o.seconds, o.show_all, false, true),
+        "watch" => {
+            require_admin()?;
+            watch::run(o.seconds, o.show_all, o.restart, false)
         }
         other => Err(format!("unknown command '{other}' (try --help)")),
     }

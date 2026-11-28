@@ -64,8 +64,19 @@ fn append(path: &PathBuf, text: &str) -> std::io::Result<()> {
     f.write_all(text.as_bytes())
 }
 
-/// Appends one line to the text log.
+/// Sends a line to the Windows debug output, which `motioneq-installer
+/// watch` (or Sysinternals DebugView with "Capture Global Win32") receives.
+/// This channel needs no file or Event Log permissions.
+pub fn debug(message: &str) {
+    crate::guard::value((), || {
+        let text = HSTRING::from(format!("MotionEQ[{}]: {message}\n", std::process::id()));
+        unsafe { windows::Win32::System::Diagnostics::Debug::OutputDebugStringW(&text) };
+    })
+}
+
+/// Appends one line to the text log (and the debug output).
 pub fn line(message: &str) {
+    debug(message);
     crate::guard::value((), || {
         let text = format!("{} [pid {}] {message}\r\n", stamp(), std::process::id());
         let note = {
@@ -84,7 +95,10 @@ pub fn line(message: &str) {
                         used = Some(p);
                         break;
                     }
-                    Err(e) => failures.push(format!("{} ({e})", p.display())),
+                    Err(e) => {
+                        debug(&format!("can't write {}: {e}", p.display()));
+                        failures.push(format!("{} ({e})", p.display()))
+                    }
                 }
             }
             st.chosen = used.clone();
@@ -103,6 +117,7 @@ pub fn line(message: &str) {
             }
         };
         if let Some(n) = note {
+            debug(&n);
             report(&n, true);
         }
     })
@@ -130,13 +145,21 @@ fn report(message: &str, warning: bool) {
             return;
         }
         unsafe {
-            let Ok(source) = RegisterEventSourceW(PCWSTR::null(), &HSTRING::from(EVENT_SOURCE)) else { return };
+            let source = match RegisterEventSourceW(PCWSTR::null(), &HSTRING::from(EVENT_SOURCE)) {
+                Ok(s) => s,
+                Err(e) => {
+                    debug(&format!("Event Log unavailable: {e}"));
+                    return;
+                }
+            };
             let text = HSTRING::from(format!("[pid {}] {message}", std::process::id()));
             let strings = [PCWSTR(text.as_ptr())];
             let kind = if warning { EVENTLOG_WARNING_TYPE } else { EVENTLOG_INFORMATION_TYPE };
             // Event ID 1: with EventCreate.exe as the message file (set up by
             // the installer) Event Viewer shows the text as-is.
-            let _ = ReportEventW(source, kind, 0, 1, None, 0, Some(&strings), None);
+            if let Err(e) = ReportEventW(source, kind, 0, 1, None, 0, Some(&strings), None) {
+                debug(&format!("Event Log write failed: {e}"));
+            }
             let _ = DeregisterEventSource(source);
         }
     })
