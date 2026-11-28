@@ -54,27 +54,148 @@ pub fn engine_active(endpoint_guid: &str) -> bool {
 
 /// Restarts Windows Audio and its endpoint builder so the audio engine
 /// reloads every device's effects. All sound stops for a second or two.
+///
+/// Safety first: whatever goes wrong while stopping, both services (and any
+/// other services that depend on the endpoint builder, such as the Windows
+/// MIDI Service) are always started again, with retries, and Windows Audio
+/// is confirmed running at the end. (Found 2026-11-28: a running `midisrv`
+/// made stopping the builder fail, and the old code then left Windows Audio
+/// stopped.)
 pub fn restart_audio() -> Result<(), String> {
     unsafe {
         let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
             .map_err(|e| format!("can't reach the service manager: {e}"))?;
-        let access = SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS;
-        let audio = OpenServiceW(scm, &HSTRING::from("Audiosrv"), access).map_err(|e| format!("Audiosrv: {e}"))?;
-        let builder =
-            OpenServiceW(scm, &HSTRING::from("AudioEndpointBuilder"), access).map_err(|e| format!("AudioEndpointBuilder: {e}"))?;
+        let access = SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS;
+        let open = |name: &str| OpenServiceW(scm, &HSTRING::from(name), access).map_err(|e| format!("{name}: {e}"));
+        let audio = open("Audiosrv")?;
+        let builder = open("AudioEndpointBuilder")?;
 
-        let result = (|| {
-            stop(audio, "Windows Audio")?;
-            stop(builder, "Windows Audio Endpoint Builder")?;
-            start(builder, "Windows Audio Endpoint Builder")?;
-            start(audio, "Windows Audio")
-        })();
+        // 1. Stop: Windows Audio, other running dependents, then the builder.
+        let mut problems: Vec<String> = Vec::new();
+        if let Err(e) = stop(audio, "Windows Audio") {
+            problems.push(e);
+        }
+        let mut dependents: Vec<(SC_HANDLE, String)> = Vec::new();
+        if problems.is_empty() {
+            for name in running_dependents(builder) {
+                if name.eq_ignore_ascii_case("Audiosrv") {
+                    continue;
+                }
+                match open(&name) {
+                    Ok(h) => {
+                        match stop(h, &name) {
+                            Ok(()) => {}
+                            Err(e) => problems.push(e),
+                        }
+                        dependents.push((h, name));
+                    }
+                    Err(e) => problems.push(e),
+                }
+            }
+            if problems.is_empty() {
+                if let Err(e) = stop(builder, "Windows Audio Endpoint Builder") {
+                    problems.push(e);
+                }
+            }
+        }
 
+        // 2. Always bring everything back, whatever happened above.
+        let mut start_problems = Vec::new();
+        let mut bring_back = |svc: SC_HANDLE, what: &str| {
+            let mut last = Ok(());
+            for attempt in 0..3u64 {
+                last = start(svc, what);
+                if last.is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(800 * (attempt + 1)));
+            }
+            if let Err(e) = last {
+                start_problems.push(e);
+            }
+        };
+        bring_back(builder, "Windows Audio Endpoint Builder");
+        bring_back(audio, "Windows Audio");
+        for (h, name) in &dependents {
+            bring_back(*h, name);
+        }
+
+        let audio_running = state(audio) == SERVICE_RUNNING;
+        for (h, _) in dependents {
+            let _ = CloseServiceHandle(h);
+        }
         let _ = CloseServiceHandle(audio);
         let _ = CloseServiceHandle(builder);
         let _ = CloseServiceHandle(scm);
-        result
+
+        if !audio_running {
+            return Err(format!(
+                "Windows Audio didn't start again ({}). Run  Start-Service Audiosrv  in this administrator \
+                 window, or restart Windows.",
+                problems.iter().chain(&start_problems).cloned().collect::<Vec<_>>().join("; ")
+            ));
+        }
+        if !problems.is_empty() || !start_problems.is_empty() {
+            // Audio is running again, but the restart may not have reloaded
+            // the effects: say so instead of failing.
+            return Err(format!(
+                "Windows Audio is running, but the restart wasn't complete ({}). Restart Windows to be sure \
+                 the change is applied.",
+                problems.iter().chain(&start_problems).cloned().collect::<Vec<_>>().join("; ")
+            ));
+        }
+        Ok(())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reads the real system (no admin needed): Windows Audio depends on the
+    /// endpoint builder and is normally running.
+    #[test]
+    fn finds_running_dependents_of_the_endpoint_builder() {
+        unsafe {
+            let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT).unwrap();
+            let aeb = OpenServiceW(scm, &HSTRING::from("AudioEndpointBuilder"), SERVICE_ENUMERATE_DEPENDENTS).unwrap();
+            let names = running_dependents(aeb);
+            println!("running dependents: {names:?}");
+            assert!(names.iter().any(|n| n.eq_ignore_ascii_case("Audiosrv")), "{names:?}");
+            let _ = CloseServiceHandle(aeb);
+            let _ = CloseServiceHandle(scm);
+        }
+    }
+}
+
+/// Names of running services that depend on `svc`.
+unsafe fn running_dependents(svc: SC_HANDLE) -> Vec<String> {
+    let mut needed = 0u32;
+    let mut count = 0u32;
+    // First call: ask for the size.
+    let _ = unsafe { EnumDependentServicesW(svc, SERVICE_ACTIVE, None, 0, &mut needed, &mut count) };
+    if needed == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        EnumDependentServicesW(
+            svc,
+            SERVICE_ACTIVE,
+            Some(buf.as_mut_ptr() as *mut ENUM_SERVICE_STATUSW),
+            needed,
+            &mut needed,
+            &mut count,
+        )
+    };
+    if ok.is_err() {
+        return Vec::new();
+    }
+    let entries = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const ENUM_SERVICE_STATUSW, count as usize) };
+    entries
+        .iter()
+        .filter_map(|e| unsafe { e.lpServiceName.to_string().ok() })
+        .collect()
 }
 
 unsafe fn state(svc: SC_HANDLE) -> SERVICE_STATUS_CURRENT_STATE {
@@ -86,10 +207,10 @@ unsafe fn state(svc: SC_HANDLE) -> SERVICE_STATUS_CURRENT_STATE {
 }
 
 unsafe fn wait_for(svc: SC_HANDLE, want: SERVICE_STATUS_CURRENT_STATE, what: &str) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while unsafe { state(svc) } != want {
         if Instant::now() > deadline {
-            return Err(format!("{what} did not respond in 20 s; restart Windows to finish"));
+            return Err(format!("{what} did not respond in 30 s"));
         }
         std::thread::sleep(Duration::from_millis(100));
     }

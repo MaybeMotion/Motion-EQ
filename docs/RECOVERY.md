@@ -22,6 +22,14 @@ protection on, then **Create**.
 
 Try these in order. Each one is enough on its own.
 
+0. **Check Windows Audio is running.** If MotionEQ shows "No playback
+   device", the Windows Audio service may simply be stopped. In an
+   administrator PowerShell:
+   ```powershell
+   Start-Service Audiosrv
+   ```
+   (Before 2026-11-28 the installer's audio restart could leave it stopped
+   when the Windows MIDI Service was running; that is fixed.)
 1. **Uninstall with MotionEQ** (administrator PowerShell, in the folder that
    has `motioneq-installer.exe`):
    ```powershell
