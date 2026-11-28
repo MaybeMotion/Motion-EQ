@@ -132,7 +132,9 @@ fn require_admin() -> Result<(), String> {
         Ok(())
     } else {
         Err("this step changes system audio settings, so it needs administrator rights.\n\
-             Open PowerShell with \"Run as administrator\" and run the same command again."
+             Press Start, type PowerShell, right-click Windows PowerShell > Run as administrator,\n\
+             and run the same command in that window. (Terminals built into other apps, such as\n\
+             an editor's or Claude's terminal panel, usually can't be given administrator rights.)"
             .into())
     }
 }
